@@ -292,7 +292,7 @@ export class Sim {
     readonly seed: number,
     readonly options: SimOptions,
   ) {
-    this.world = new World(seed, NO_FAULTS);
+    this.world = new World(seed, NO_FAULTS, options.concurrency === 1);
     this.random = seededRandom(seed);
     const actor = (
       name: string,

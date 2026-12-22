@@ -213,7 +213,7 @@ operator-console`), inlined by `scripts/build-console.mjs`;
   runs this Worker before older objects; `contract.test.ts` runs in the
   suite and breaks each of the workload's checks once) and `test/sim/`
   (the seeded cluster simulation: `world.ts` the faults and the virtual
-  clock, `run.ts` the workload, `model.ts` the checkers; `scripts/sim.mjs`
+  clock, `order.ts` the order concurrent work takes effect in, `run.ts` the workload, `model.ts` the checkers; `scripts/sim.mjs`
   runs more seeds, `.github/workflows/sim.yml` nightly).
   `specs/`: spock models of the protocols.
 - `.semguard/rules/*.dl`: one semguard rule per security invariant;

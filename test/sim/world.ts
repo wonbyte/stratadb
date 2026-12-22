@@ -11,11 +11,11 @@
  *   Date.now          the virtual clock: it moves only when the simulator
  *                     moves it, or when a short timer fires (below)
  *   setTimeout        a timer of up to WARP_MAX_MS takes no real time: it
- *                     fires on a later turn of the event loop (so I/O
- *                     that completed runs first), in the order timers were
- *                     set (not by due time: each must run in the context,
- *                     a Durable Object's, that set it), and moves the
- *                     clock to its due time only when it fires.
+ *                     fires on a later turn of the event loop, the next
+ *                     due first, once no call into an object is at work
+ *                     (order.ts), in the context (a Durable Object's) that
+ *                     set it, and moves the clock to its due time only when
+ *                     it fires.
  *                     clearTimeout cancels it, and a cancelled timer moves
  *                     nothing. Longer timers (time limits racing a call)
  *                     keep their real delay.
@@ -33,15 +33,20 @@
  * runs alarms when it chooses (`runAlarms`), and only those of objects
  * this world called, by the name it called them by.
  *
+ * An object aborted during a call is cut at a place the seed picks, never
+ * after a delay (how far a call gets in one is not the seed's to say): see
+ * `abortMidCall`.
+ *
  * Faults are drawn per object name from a stream of their own, so the
  * faults one object sees do not depend on how calls to other objects
  * interleave.
  *
  * A seed is independent of what ran before it in the isolate: `freshCluster`
  * wipes every object, KV namespace and the bucket, and `install` clears the
- * isolate's caches. Interleavings of concurrent I/O inside one request (a
- * Promise.all over shards) follow the runtime, which a seed cannot fix: in
- * practice they settle the same way, and the determinism test checks it.
+ * isolate's caches. Nor may it depend on how long anything really takes,
+ * which a busy machine or a new runtime changes. Calls made at once (a
+ * Promise.all over shards) run as the runtime likes, so what they share is
+ * put in order (order.ts). The determinism test checks it.
  */
 
 import {
@@ -65,6 +70,7 @@ import { clearThrottled } from "../../src/worker/rate-limit";
 import { clearGrantCache } from "../../src/worker/oauth";
 import { resetCluster } from "../support/cluster";
 import { seededRandom } from "../support/helpers";
+import { KINDS, Order, type Callee, type Kind } from "./order";
 
 /** Where the virtual clock starts: 2035-01-01, ahead of any real alarm. */
 export const SIM_EPOCH = Date.UTC(2035, 0, 1);
@@ -223,8 +229,6 @@ interface CachedEntry {
 
 type RpcMethod = (...args: unknown[]) => Promise<unknown>;
 
-type Kind = "shard" | "directory" | "coordinator" | "budget";
-
 /** Errors the runtime gives for a call that may be retried. */
 function transientError(message: string): Error {
   return Object.assign(new Error(message), { retryable: true });
@@ -243,11 +247,6 @@ function namespaceOf(kind: Kind): DurableObjectNamespace {
       return env.BUDGET;
   }
 }
-
-/** The runtime's setTimeout, as it was before any world replaced it. */
-const runtimeSetTimeout = globalThis.setTimeout;
-
-const KINDS: readonly Kind[] = ["coordinator", "shard", "directory", "budget"];
 
 const namespacePrototype = Object.getPrototypeOf(
   env.SHARD,
@@ -304,15 +303,17 @@ export class World {
   private readonly names = new Map<Kind, Set<string>>();
   /** When a client's suspension lookup failed (simulated time). */
   private readonly gateLookupFailures: number[] = [];
-  /** Short timers set and not yet fired or cleared. */
-  private readonly timers = new Set<number>();
-  private timerOrder = 0;
+  /** What puts the concurrent work of a seed in order. */
+  private readonly order: Order;
   private restore: (() => void)[] = [];
 
   constructor(
     readonly seed: number,
     faults: FaultRates,
+    /** One step at a time: each is waited out before the next. */
+    sequential: boolean,
   ) {
+    this.order = new Order(sequential);
     this.now = epochOf(seed);
     this.faults = faults;
     this.streams = new Streams(seed);
@@ -341,7 +342,6 @@ export class World {
     ] as { mockRestore(): void }[];
     const realSetTimeout = globalThis.setTimeout;
     const realClearTimeout = globalThis.clearTimeout;
-    const timers = this.timers;
     const warped = ((
       callback: (...args: unknown[]) => void,
       delay?: number,
@@ -351,27 +351,20 @@ export class World {
       if (ms > WARP_MAX_MS) {
         return realSetTimeout(callback, ms, ...args);
       }
-      const order = ++this.timerOrder;
       const due = this.now + ms;
-      timers.add(order);
-      // A turn of the event loop later (what I/O has completed runs
-      // first), in the context that set it: a Durable Object's timer runs
-      // in that object. The clock moves to its due time only now.
-      realSetTimeout(() => {
-        if (!timers.delete(order)) {
-          return; // Cleared: it moves nothing.
-        }
+      const simTimer = this.order.setTimer(due, () => {
+        // The clock moves to its due time only now.
         this.now = Math.max(this.now, due);
         this.stats.sleepsWarped += 1;
         callback(...args);
-      }, 0);
-      return { simTimer: order } as unknown as ReturnType<typeof setTimeout>;
+      });
+      return { simTimer } as unknown as ReturnType<typeof setTimeout>;
     }) as typeof setTimeout;
     const cleared = ((timer?: unknown) => {
       const simTimer = (timer as { simTimer?: unknown } | null | undefined)
         ?.simTimer;
       if (typeof simTimer === "number") {
-        timers.delete(simTimer);
+        this.order.clearTimer(simTimer);
         return;
       }
       realClearTimeout(timer as Parameters<typeof clearTimeout>[0]);
@@ -381,7 +374,6 @@ export class World {
     this.restore.push(() => {
       globalThis.setTimeout = realSetTimeout;
       globalThis.clearTimeout = realClearTimeout;
-      timers.clear();
     });
     const jitter = seededRandom(hash(`jitter|${this.seed}`));
     spies.push(vi.spyOn(Math, "random").mockImplementation(() => jitter()));
@@ -439,6 +431,7 @@ export class World {
     this.restore.push(() => {
       namespacePrototype.getByName = realGetByName;
     });
+    this.restore.push(this.order.wrapObjects());
     // A request logs a line; thousands of them would bury a failure.
     for (const method of ["log", "info", "warn", "error"] as const) {
       spies.push(vi.spyOn(console, method).mockImplementation(() => undefined));
@@ -590,7 +583,8 @@ export class World {
         const invoke: RpcMethod = (...args) =>
           (target as unknown as Record<string, RpcMethod>)[method]?.(...args) ??
           Promise.reject(new TypeError(`no method ${method}`));
-        const call = async (...args: unknown[]): Promise<unknown> => {
+        const callee: Callee = { kind, name, method };
+        const send = async (...args: unknown[]): Promise<unknown> => {
           if (world.halted) {
             throw new Error("sim: halted");
           }
@@ -612,20 +606,22 @@ export class World {
           threshold += faults.rpcDropResponse;
           if (roll < threshold) {
             world.stats.rpcDroppedResponses += 1;
-            await invoke(...args);
-            throw transientError("sim: response dropped");
+            return world.order.inOrder(async () => {
+              await world.order.run(callee, () => invoke(...args));
+              throw transientError("sim: response dropped");
+            });
           }
           threshold += faults.rpcAbortMidCall;
           if (roll < threshold) {
             world.stats.rpcAborts += 1;
-            const call = invoke(...args);
-            // Handled below; the abort is sent once the call is under way.
-            call.catch(() => undefined);
-            await world.abortMidCall(kind, name, call);
-            return call;
+            return world.order.inOrder(() =>
+              world.abortMidCall(callee, () => invoke(...args)),
+            );
           }
-          return invoke(...args);
+          return world.order.run(callee, () => invoke(...args));
         };
+        const call = (...args: unknown[]): Promise<unknown> =>
+          world.order.sendFromHere(() => send(...args));
         if (kind !== "budget" || method !== "gateSuspension") {
           return call;
         }
@@ -653,34 +649,29 @@ export class World {
   }
 
   /**
-   * Aborts the object `call` runs in while it runs, as far as this can be
-   * arranged from outside: the abort is sent a turn of the event loop
-   * after the call, so a call that awaits anything (storage, another
-   * object) is cut short; one that finishes in a single turn has already
-   * answered, and then the abort only drops the object's memory before
-   * the next call (`rpcAbortsAfter` counts those).
+   * Makes a call and aborts the object that runs it, at a place the seed
+   * picks. A call that calls other objects is cut at the first of those:
+   * before it is sent, or once it (and any sent beside it) was answered,
+   * so the other object did its part and this one never learns of it. A
+   * call that makes none has answered by then (`rpcAbortsAfter` counts
+   * those): the object loses its memory, and the answer is lost with it
+   * or not.
    */
   private async abortMidCall(
-    kind: Kind,
-    name: string,
-    call: Promise<unknown>,
-  ): Promise<void> {
-    let settled = false;
-    void call.then(
-      () => {
-        settled = true;
-      },
-      () => {
-        settled = true;
-      },
-    );
-    await new Promise<void>((resolve) => {
-      runtimeSetTimeout(resolve, 0);
-    });
+    callee: Callee,
+    invoke: () => Promise<unknown>,
+  ): Promise<unknown> {
+    const { kind, name } = callee;
+    const when = this.draw(`cut|${kind}:${name}`) < 0.5 ? "before" : "after";
+    const { settled, call } = await this.order.runCut(callee, when, invoke);
     if (settled) {
       this.stats.rpcAbortsAfter += 1;
     }
     await this.abort(kind, name);
+    if (settled && when === "after") {
+      throw transientError("sim: aborted, its answer lost");
+    }
+    return call;
   }
 
   /**
@@ -690,13 +681,15 @@ export class World {
    */
   async abort(kind: Kind, name: string): Promise<void> {
     this.noteName(kind, name);
-    try {
-      await runInDurableObject(realStub(kind, name), (_instance, state) => {
-        state.abort("sim: evicted");
-      });
-    } catch {
-      // The abort rejects the call that made it.
-    }
+    await this.order.aborting(async () => {
+      try {
+        await runInDurableObject(realStub(kind, name), (_instance, state) => {
+          state.abort("sim: evicted");
+        });
+      } catch {
+        // The abort rejects the call that made it.
+      }
+    });
   }
 
   /** Remembers an object this world called, to run its alarm by name. */
@@ -734,6 +727,8 @@ export class World {
           // An alarm that throws is retried by the platform; here, by the
           // next round.
         }
+        // semguard: -typescript/no-await-in-loop -- alarms run one at a time, each to its end
+        await this.order.leftovers();
       }
     }
   }
@@ -773,6 +768,7 @@ export class World {
     const response = await worker.fetch(request, this.env, context);
     const body = await response.text();
     await waitOnExecutionContext(context);
+    await this.order.leftovers();
     if (roll < this.faults.httpDropRequest + this.faults.httpDropResponse) {
       this.stats.httpDroppedResponses += 1;
       return lost(true);
