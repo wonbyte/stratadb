@@ -302,6 +302,14 @@ describe("suspending a client", () => {
     const still = await as(agent.token, "PUT", `/kv/${key}`, "v4");
     expect(still.status).toBe(200);
     await still.body?.cancel();
+    // null is "no end" for either field (review: only `until` took it).
+    const open = await callJson(
+      "POST",
+      `/admin/clients/${agent.name}/suspend`,
+      { forSeconds: null, until: null },
+    );
+    expect(open.status, await open.clone().text()).toBe(200);
+    expect((await open.json<{ until: number | null }>()).until).toBeNull();
   });
 
   it("filters the operator's view of the log by route, outcome and time", async () => {

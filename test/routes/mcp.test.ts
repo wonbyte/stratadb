@@ -737,6 +737,49 @@ describe("MCP tools", () => {
     expect(route["error"]).toBe("invalid_request");
   });
 
+  it("states the routes' own bounds in its schemas", async () => {
+    // Review: each of these passed the schema and was refused by the
+    // route, so the schema told an agent the wrong limit.
+    const key = `{${unique("b")}}:k`;
+    for (const [name, args, at] of [
+      ["kv_put", { key, value: "v", if_version: 0 }, "if_version"],
+      [
+        "transaction_commit",
+        { reads: [{ key, version: 0 }], writes: [{ key, value: "v" }] },
+        "version",
+      ],
+      ["transaction_commit", { writes: [] }, "writes"],
+      [
+        "ledger_transfer",
+        {
+          transfer_id: unique("t"),
+          from_account: "a",
+          to_account: "b",
+          amount: 1_000_000_000_001,
+        },
+        "amount",
+      ],
+      ["kv_changes", { prefix: key, by: "a".repeat(33) }, "by"],
+      ["kv_undo", { cursors: ["c"], prefix: key, by: "a".repeat(33) }, "by"],
+    ] as const) {
+      // semguard: -typescript/no-await-in-loop -- one refusal at a time
+      const refused = await failed(name, args);
+      expect(refused["reason"], name).toMatch(
+        new RegExp(`^arguments\\.[a-z_.\\[\\]0-9]*${at}\\b`),
+      );
+    }
+    const prompt = await rpc("prompts/get", {
+      name: "reconcile_ledger",
+      arguments: { account_id: "acct" },
+    });
+    expect(JSON.stringify(prompt.result)).toContain("`nextAfter` is null");
+    const templates = JSON.stringify(
+      (await rpc("resources/templates/list")).result,
+    );
+    expect(templates).toContain("oldest first");
+    expect(templates).not.toContain("newest page");
+  });
+
   it("makes no outbound request", async () => {
     const spy = vi.spyOn(globalThis, "fetch");
     const key = `{${unique("o")}}:k`;

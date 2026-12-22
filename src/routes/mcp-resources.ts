@@ -139,7 +139,7 @@ export function resourceTemplates(): Record<string, unknown> {
         name: "ledger-entries",
         title: "A ledger account's entries",
         description:
-          "The newest page of an account's entries; page further with the ledger_list_entries tool.",
+          "The first page of an account's entries, oldest first; page further with the ledger_list_entries tool.",
         mimeType: JSON_TYPE,
       },
     ],

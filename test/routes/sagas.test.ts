@@ -1129,6 +1129,25 @@ describe("submission", () => {
     expect(await valueOf(`{${tag}}:2-0`)).toBeNull();
   });
 
+  it("refuses a read at version 0 when the plan is checked", async () => {
+    // Review: the plan took it, and the step then failed at its commit.
+    const key = `{${unique("v0")}}:k`;
+    const refused = await refusal(
+      await start({
+        steps: [
+          {
+            kv: {
+              reads: [{ key, version: 0 }],
+              writes: [{ key, value: "v" }],
+            },
+          },
+        ],
+      }),
+    );
+    expect(refused.error).toBe("invalid_request");
+    expect(refused.reason).toContain("positive integer");
+  });
+
   it("refuses a saga that would outlive the minted token starting it", async () => {
     const agent = await createClient({ delegation: true });
     const mint = await as(agent.token, "POST", "/tokens", {

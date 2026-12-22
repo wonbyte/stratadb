@@ -480,7 +480,8 @@ An operator can stop a client without deleting it:
 `POST /admin/clients/<name>/suspend` (admin token only). Its body is
 optional:
 
-- `reason`: at most 500 characters; kept for operators, never shown to
+- `reason`: at most 500 characters, none of them a control character;
+  kept for operators, never shown to
   the client, never logged.
 - `scope`: `"all"` (the default) stops everything the client does;
   `"writes"` stops its writes only, so an agent being investigated can
@@ -560,8 +561,10 @@ unavailable`), and a shard that holds the suspension still refuses
 "client_suspended"`); one whose commit was decided is finished, as a
   decided commit always is. Propose and approve it again after resuming
   if it is still wanted.
-- The answer is `{ "client", "suspended": true, "since", "until",
-"scope", "exact", "effectiveBy", "drained", "inFlight", "shards" }`:
+- The answer is `{ "client", "suspended": true, "version", "since",
+"until", "scope", "exact", "effectiveBy", "drained", "inFlight",
+"shards" }`: `version` counts the changes of the client's suspension
+  (each suspend and resume takes the next);
   `exact` says which kind of client it is; `effectiveBy` is, for an
   exact client, when it drained (`null` while not drained); for another,
   when every request of the client is surely refused: the time described
@@ -673,7 +676,8 @@ null, "recorded": false }`.
 - The log keeps the newest 10,000 entries of a client, none older than
   30 days. It is kept when the client is deleted (a client created again
   under the name sees it); `GET /admin/clients/<name>/activity` shows it
-  to the operator, with the suspension and its reason. Its filters, each
+  to the operator, with the suspension and its reason, for a client
+  that exists (404 otherwise: read a client's log before deleting it). Its filters, each
   optional, combine: `token=<token id>` (a minted token's), `grant=<grant
 id>` (an OAuth grant's), `route=<route name>` (as an entry shows it,
   such as `/kv` or `/ledger/transfers`), `outcome=ok|failed|unknown`
@@ -1258,7 +1262,8 @@ under no schema is not checked.
 | `GET /schemas` | 200     | `?prefix=` optional: the schemas that apply to your keys |
 
 Each entry of `{ "schemas": [...] }` is
-`{ "prefix", "schema", "candidate", "updatedAt", "summary" }`. A schema
+`{ "prefix", "schema", "candidate", "updatedAt", "summary" }`, with
+`"candidateSummary"` when it has a candidate. A schema
 is listed when its prefix and one of the token's key prefixes overlap,
 meaning one starts with the other; a token with every key sees every
 schema. With `prefix`, which must be in the token's scope, only the
@@ -1298,7 +1303,8 @@ tool `schema_get` and the resource `stratadb://schema/{prefix}`.
   never stall a write. Backreferences, lookaround, named
   groups, `\b` and `\p{...}` are refused when the schema is stored.
 - **Size limits.** At most 64 prefixes may have a schema. A schema may be
-  at most 16 KiB of JSON, 1,000 nodes and 32 levels deep.
+  at most 16 KiB of JSON, 1,000 nodes, and nested 32 levels below its
+  root.
 
 **Candidates (warn mode).** A schema can be tried out before it is
 enforced. `PUT /admin/schemas/<prefix>?mode=warn` stores it as the
@@ -2160,6 +2166,7 @@ same `requestId` and `traceId`, so one trace id finds them all.
 | `saga_list`             | `GET /sagas?status=`                     | yes       | no          | yes        |
 | `saga_cancel`           | `POST /sagas/<id>/cancel`                | no        | yes         | yes        |
 | `schema_get`            | `GET /schemas?prefix=`                   | yes       | no          | yes        |
+| `search`                | `POST /search`                           | yes       | no          | yes        |
 | `whoami`                | `GET /whoami`                            | yes       | no          | yes        |
 
 `tools/list` gives each tool's arguments as a JSON Schema (snake_case:

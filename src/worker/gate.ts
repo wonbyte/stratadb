@@ -607,14 +607,20 @@ export function validateTerms(
   const scope: SuspensionScope = rawScope === "writes" ? "writes" : "all";
   const rawUntil = body["until"];
   const rawFor = body["forSeconds"];
-  if (rawUntil !== undefined && rawFor !== undefined) {
+  if (
+    rawUntil !== undefined &&
+    rawUntil !== null &&
+    rawFor !== undefined &&
+    rawFor !== null
+  ) {
     throw new DomainError(
       "invalid_request",
       "give until or forSeconds, not both",
     );
   }
   let until: number | null = null;
-  if (rawFor !== undefined) {
+  // null is "none", for either (review: only `until` took it).
+  if (rawFor !== undefined && rawFor !== null) {
     if (
       typeof rawFor !== "number" ||
       !Number.isSafeInteger(rawFor) ||

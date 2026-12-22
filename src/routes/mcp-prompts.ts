@@ -66,7 +66,7 @@ const PROMPTS: readonly Prompt[] = [
       [
         `Reconcile the stratadb ledger account ${JSON.stringify(args["account_id"] ?? "")}.`,
         "1. Read it with ledger_get_account: its kind and balance (integers in minor units).",
-        "2. Page through ledger_list_entries until `next` is null, keeping every entry.",
+        "2. Page through ledger_list_entries until `nextAfter` is null (pass it as `after`), keeping every entry.",
         "3. Sum the entries' amounts as the entries say (credits in, debits out) and compare with the balance. A user account must never be below zero.",
         "4. Report the balance, the sum, the number of entries and any difference, with the transfer ids involved.",
         "Do not move money to fix a difference: report it. A transfer is applied at most once per transfer_id, so never retry a transfer under a new id after an unknown outcome.",
