@@ -462,7 +462,8 @@ function expectStatus(...statuses: number[]) {
 /**
  * Measures one path: a first request warms it, a second is counted.
  * `make` is called again for each, and again for a retake (support/cost.ts),
- * so a request it builds with new keys needs a new idempotency key too. The
+ * so a request it builds with new keys needs a new idempotency key too, and
+ * the keys one slot (`{cost}`): a shard's first write costs more. The
  * clock stands still from the warm-up to the end of the measurement.
  */
 async function costOf(
@@ -713,7 +714,12 @@ describe("search, whoami, MCP", () => {
       expectStatus(409),
     );
     await costOf("PUT /kv (search on for the prefix)", () =>
-      request("PUT", `/kv/cost-doc/${serial++}`, env.API_TOKEN, "beta words"),
+      request(
+        "PUT",
+        `/kv/cost-doc/{cost}-${serial++}`,
+        env.API_TOKEN,
+        "beta words",
+      ),
     );
     await costOf("POST /search (search on)", () =>
       request("POST", "/search", env.API_TOKEN, {
@@ -781,7 +787,7 @@ describe("writes by kind of caller", () => {
     expect(stored.status, await stored.clone().text()).toBe(200);
     await stored.body?.cancel();
     await costOf("PUT /kv (a key schema on the prefix)", () =>
-      request("PUT", `/kv/cost-schema/${serial++}`, env.API_TOKEN, "{}"),
+      request("PUT", `/kv/cost-schema/{cost}-${serial++}`, env.API_TOKEN, "{}"),
     );
   });
 });
