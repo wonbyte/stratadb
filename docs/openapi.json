@@ -3230,7 +3230,7 @@
         "tags": ["branches", "changesets"],
         "operationId": "proposeBranch",
         "summary": "Propose what a branch wrote as a change set",
-        "description": "Stages the branch's writes as a change set, each key required to be still at the base version it was first branched over, or rebased on (a branch write with `If-Match: \"<n>\"`); the branch then takes no writes, nor a discard (409 `branch_closed`). A key the base changed since refuses it (409 `transaction_conflict` with `changed`: `{ key, branched, now }`), as does a schema violation (422) or a branch that changes nothing (400); nothing is staged and the branch takes writes again. A refusal from the coordinator leaves it being proposed: send the same request again. Follow the change set with `GET /changesets/{id}`.",
+        "description": "Stages the branch's writes as a change set, each key required to be still at the base version it was first branched over, or rebased on (a branch write with `If-Match: \"<n>\"`); the branch then takes no writes, nor a discard (409 `branch_closed`). A key the base changed since refuses it (409 `transaction_conflict` with `changed`: `{ key, branched, now }`), as does a schema violation (422) or a branch that changes nothing (400); nothing is staged and the branch takes writes again. A definite refusal from the coordinator (a limit, a malformed proposal) stages nothing either, and the branch takes writes again; only an unknown outcome (503 `unavailable`) or 409 `idempotency_conflict` leaves it being proposed: send the same request again. Follow the change set with `GET /changesets/{id}`.",
         "parameters": [
           {
             "name": "id",
@@ -3282,7 +3282,7 @@
         },
         "responses": {
           "200": {
-            "description": "A replay: the change set this proposal staged.",
+            "description": "A replay: the change set this proposal staged, and the branch (null when a promotion or a restore dropped it meanwhile).",
             "headers": {
               "Idempotent-Replayed": {
                 "$ref": "#/components/headers/IdempotentReplayed"
@@ -3299,7 +3299,14 @@
                       "type": "object",
                       "properties": {
                         "branch": {
-                          "$ref": "#/components/schemas/Branch"
+                          "oneOf": [
+                            {
+                              "$ref": "#/components/schemas/Branch"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         }
                       }
                     }
@@ -3847,7 +3854,7 @@
         "tags": ["branches"],
         "operationId": "branchKvList",
         "summary": "List keys through a branch",
-        "description": "The base's keys under the prefix with the branch's writes merged in, in key order, without the keys the branch deleted; the branch's items carry `branched: true`. No snapshot.",
+        "description": "The base's keys under the prefix with the branch's writes merged in, in key order, without the keys the branch deleted; the branch's items carry `branched: true`. The answer names the `branch`; its `snapshot` is the base's.",
         "parameters": [
           {
             "name": "id",
@@ -3901,7 +3908,20 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ListPage"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ListPage"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "branch": {
+                          "type": "string",
+                          "description": "The branch's id."
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -3977,6 +3997,10 @@
                     },
                     "snapshots": {
                       "$ref": "#/components/schemas/Snapshots"
+                    },
+                    "branch": {
+                      "type": "string",
+                      "description": "The branch's id."
                     }
                   }
                 }
@@ -5271,6 +5295,10 @@
           "expiresAt": {
             "type": "integer",
             "description": "Milliseconds since the epoch; only for a key that expires."
+          },
+          "branched": {
+            "const": true,
+            "description": "Only in a read on a branch: the value is the branch's own."
           }
         }
       },

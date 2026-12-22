@@ -938,9 +938,11 @@ describe("a branch being proposed", () => {
       return { early, state: row?.state ?? null };
     });
     expect(kept.state).toBe("proposing");
-    // The same request again finishes the proposal.
+    // The same request again finishes the proposal, and says that an
+    // earlier attempt staged the change set.
     const finished = await propose(branch, "held-1");
-    expect(finished.status, await finished.clone().text()).toBe(201);
+    expect(finished.status, await finished.clone().text()).toBe(200);
+    expect(finished.headers.get("idempotent-replayed")).toBe("true");
     const { id } = await finished.json<{ id: string }>();
     expect((await approve(id)).status).toBe("applied");
     expect(await baseValue(key)).toBe("mine");
@@ -1085,6 +1087,36 @@ describe("a branch being proposed", () => {
       },
     );
     expect(left).toBe(0);
+  });
+
+  it("answers a proposal an earlier attempt staged as a replay", async () => {
+    // Review: staged at the coordinator, the answer lost before the
+    // branch was marked; the attempt that finished it answered 201, as if
+    // it had staged a new change set.
+    const prefix = `{${unique("half")}}:`;
+    const branch = await makeBranch(prefix);
+    await branchPutOk(branch.id, `${prefix}k`, "mine");
+    let lost = false;
+    const losing = workerAround(async (propose) => {
+      const staged = await propose();
+      if (!lost) {
+        lost = true;
+        throw new Error("the answer was lost");
+      }
+      return staged;
+    });
+    const key = unique("half");
+    let response = await proposeThrough(losing, branch, key);
+    if (response.status >= 500) {
+      await response.body?.cancel();
+      response = await propose(branch, key);
+    }
+    expect(lost).toBe(true);
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(response.headers.get("idempotent-replayed")).toBe("true");
+    expect(
+      await response.json<{ status: string; branch: Branch }>(),
+    ).toMatchObject({ status: "pending", branch: { status: "proposed" } });
   });
 
   it("answers the change set it staged when the branch is gone before it is marked", async () => {

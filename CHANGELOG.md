@@ -80,6 +80,30 @@ migration, and every new RPC argument and slot page field is optional.
 - **Tests no longer bound real time closely.** Four asserted that
   something took under one or two seconds of real time, and one that a
   real request finished within 50 ms; a busy runner could fail them.
+- **Fixed (review): a placement changed during a promotion left the
+  promoted slots unreachable.** `POST /admin/placements` and its
+  `DELETE` took the map version the promotion had planned for its own
+  commit; the promotion then passed for committed, purged the source and
+  ended with its copy outside the map, every key of those slots
+  answering 503. Both are refused (409 `rebalance_in_progress`) while a
+  promotion runs, and the commit step checks the map names its copies,
+  not only its version.
+- **Fixed (review): a rebalance target that had been a discarded copy
+  served without suspensions or feed settings.** The Directory trusted
+  its note of what it had handed the shard, whose storage the discard
+  had wiped. A move's target that holds no slot yet is asked what it
+  has.
+- **Fixed (review): an abandoned saga's unused budget stayed counted for
+  a day.** Abandoning set the saga due at the end of its retention, so
+  the alarm gave nothing back until then; it is due at once, as any
+  ended saga.
+- **Fixed (review): a branch proposal finished by a retry answered 201.**
+  When an earlier attempt had staged the change set and failed before
+  marking the branch, the attempt that finished it now answers 200 with
+  `Idempotent-Replayed`, as the docs say of a replay.
+- **docs/openapi.json corrected for branches**: when a refused proposal
+  reopens the branch, `branch: null` on a replay, and the `branch` and
+  `branched` fields of reads on a branch.
 - **Stricter repository checks.** `scripts/semguard.sh baseline` refuses
   while a denying rule is violated, and the check refuses a baseline that
   accepts one. The warning ratchet compares counts per rule and file, so
@@ -2391,6 +2415,17 @@ shard, a few keys or the whole cluster, per-client tokens, rate limits,
 structured logs, tracing and metrics. See the git history for details.
 
 ## Client
+
+### Unreleased
+
+- **Fixed: an error's `code` could be an object or a number.** An error
+  body that is JSON but not stratadb's (a proxy's or the platform's
+  `{"error": {"code": 1102}}`) had its fields taken as they came; `code`,
+  `reason` and `requestId` are taken only when they are text, and
+  `details` only from an object. Otherwise the error is `http_error`,
+  as for a body that is not JSON.
+- `branches.discard` documents that it answers `false` when an attempt of
+  the same call discarded the branch and its answer was lost.
 
 ### 0.6.0
 
