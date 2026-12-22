@@ -104,6 +104,21 @@ migration, and every new RPC argument and slot page field is optional.
 - **docs/openapi.json corrected for branches**: when a refused proposal
   reopens the branch, `branch: null` on a replay, and the `branch` and
   `branched` fields of reads on a branch.
+- **Fixed (review): a lease or queue call could break a transaction.**
+  Sent with the Idempotency-Key of a multi-slot transaction prepared in
+  its slot, it was recorded under that key; the transaction's commit
+  there then answered `idempotency_conflict` and it stayed applied in
+  its other slots only, this slot's keys locked for a day. The call is
+  refused (409 `idempotency_conflict`), as a key-value write already was.
+- **Fixed (review): a busy shard's alarm could be pushed back for ever.**
+  Every prepare of a transfer or a transaction set the alarm a second
+  from its own time, so a shard prepared on more than once a second
+  shipped no change log, checked no in-doubt hold and swept nothing. A
+  pending alarm is never moved later.
+- **Fixed (review):** a schema `pattern` that writes half a surrogate
+  pair as a `\u` escape is refused when stored (it matched nothing, so
+  it refused every value); the router no longer waits after its last
+  attempt on a moving slot.
 - **Stricter repository checks.** `scripts/semguard.sh baseline` refuses
   while a denying rule is violated, and the check refuses a baseline that
   accepts one. The warning ratchet compares counts per rule and file, so

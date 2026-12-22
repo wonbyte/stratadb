@@ -234,6 +234,7 @@ describe("compileSchema refuses loudly", () => {
     ["null", null],
     ["a number", 3],
     ["a backreference", { pattern: "(a)\\1" }],
+    ["half a surrogate pair as an escape", { pattern: "\\uD83D\\uDE00" }],
     ["a lookahead", { pattern: "a(?=b)" }],
     ["a lookbehind", { pattern: "(?<=a)b" }],
     ["a named group", { pattern: "(?<n>a)" }],

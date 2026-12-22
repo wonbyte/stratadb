@@ -68,6 +68,24 @@ export function findKeyed(
   now: number,
 ): number | null {
   dropExpiredRecord(sql, slot, op.idempotencyKey, now);
+  // A multi-slot transaction prepared in this slot records its commit
+  // under its key (as commitKeys refuses, kv.ts): an operation recorded
+  // under it first would make the part's commit a conflict, and leave the
+  // transaction applied in its other slots only.
+  if (
+    sql
+      .exec(
+        "SELECT 1 FROM kv_parts WHERE txn_id = ? AND slot = ? LIMIT 1",
+        op.idempotencyKey,
+        slot,
+      )
+      .toArray().length > 0
+  ) {
+    throw new DomainError(
+      "idempotency_conflict",
+      "that idempotency key is in use by a transaction",
+    );
+  }
   const row = sql
     .exec<{ fingerprint: string; seq: number }>(
       "SELECT fingerprint, seq FROM kv_commits WHERE slot = ? AND idempotency_key = ?",

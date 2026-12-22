@@ -429,6 +429,10 @@ export async function callSharedOwner<T>(
       // the last attempt only: the move may have committed meanwhile and the
       // slot be served by its new owner, but asking on every attempt would
       // flood the single Directory while a large slot is copied.
+      if (attempt === MAX_ROUTING_ATTEMPTS) {
+        // The last attempt: nothing follows the wait.
+        break;
+      }
       // semguard: -typescript/no-await-in-loop -- retries wait between attempts while the slot moves
       await sleep(backoffDelayMs(attempt, DEFAULT_RETRY_POLICY));
       const lastChance = attempt === MAX_ROUTING_ATTEMPTS - 1;
