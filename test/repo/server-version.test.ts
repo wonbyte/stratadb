@@ -16,6 +16,7 @@ import compatScript from "../../scripts/compat-check.mjs?raw";
 import apiDoc from "../../docs/api.md?raw";
 import { SERVER_FEATURES, SERVER_VERSION } from "../../src/core/version";
 import { MCP_SERVER_VERSION } from "../../src/routes/mcp";
+import { TOOLS_BY_NAME } from "../../src/routes/mcp-tools";
 
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
@@ -115,6 +116,18 @@ describe("the server's version", () => {
     for (const feature of SERVER_FEATURES) {
       expect(whoami, feature).toContain(`\`${feature}\``);
     }
+  });
+});
+
+describe("the API reference's table of MCP tools", () => {
+  it("has a row for every tool, and none for another", () => {
+    // Review: `search` was served and had no row.
+    const rows = [...apiDoc.matchAll(/^\| `([a-z_]+)` +\| `[A-Z]+ \//gm)].map(
+      (match) => match[1],
+    );
+    expect(rows.toSorted((a, b) => ((a ?? "") < (b ?? "") ? -1 : 1))).toEqual(
+      [...TOOLS_BY_NAME.keys()].toSorted((a, b) => (a < b ? -1 : 1)),
+    );
   });
 });
 

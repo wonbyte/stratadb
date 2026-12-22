@@ -104,6 +104,22 @@ migration, and every new RPC argument and slot page field is optional.
 - **docs/openapi.json corrected for branches**: when a refused proposal
   reopens the branch, `branch: null` on a replay, and the `branch` and
   `branched` fields of reads on a branch.
+- **Docs, OpenAPI and MCP schemas brought in line with the routes
+  (review).** The runbook said deleting a client ends its suspension (it
+  is kept; a client created again starts free). `docs/openapi.json`:
+  a branch write's `If-Match` takes the branch's own ETag (`"b<n>"`) and
+  no binary body; a read version is at least 1 and a staged write's
+  `ttl` has its maximum; a saga's compensation is stated per step kind;
+  `If-None-Match` on a delete is described as a delete's. MCP: the tool
+  table lists `search`; `if_version`, a commit's read versions and
+  `writes`, a transfer's `amount` and the `by` of `kv_changes` and
+  `kv_undo` state the routes' bounds; the `reconcile_ledger` prompt
+  names `nextAfter`; the ledger entries resource is the oldest page, not
+  the newest. Smaller corrections to the suspend answer (`version`), the
+  activity log of a deleted client, schema depth and `candidateSummary`.
+- **A saga plan refuses a read at version 0** (400), which before failed
+  the step at its commit. `POST /admin/clients/<name>/suspend` takes
+  `forSeconds: null` as it takes `until: null`.
 - **Stricter repository checks.** `scripts/semguard.sh baseline` refuses
   while a denying rule is violated, and the check refuses a baseline that
   accepts one. The warning ratchet compares counts per rule and file, so

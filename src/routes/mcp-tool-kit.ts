@@ -192,7 +192,7 @@ export const DRY_RUN: Schema = {
 };
 export const VERSION: Schema = {
   type: "integer",
-  minimum: 0,
+  minimum: 1,
   description:
     "Write only if the key is still at this version (from kv_get); otherwise the answer is precondition_failed and nothing changes. On a branch, the branch's own version of the key (kv_get answered `branched: true`).",
 };

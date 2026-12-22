@@ -533,7 +533,7 @@ own, created and revoked without a deploy:
 ```sh
 curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
   "$URL/admin/clients" -d '{"name":"myapp"}'    # answers the token, once
-curl -s -H "$AUTH" "$URL/admin/clients"           # names and creation times
+curl -s -H "$AUTH" "$URL/admin/clients"           # names, creation times, scopes, policies
 curl -s -X DELETE -H "$AUTH" "$URL/admin/clients/myapp"
 ```
 
@@ -567,7 +567,7 @@ rotation:
 curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
   "$URL/admin/clients/<name>/suspend" \
   -d '{"reason":"refund loop, ticket 123"}'
-# {"client":"<name>","suspended":true,"since":...,"until":null,
+# {"client":"<name>","suspended":true,"version":1,"since":...,"until":null,
 #  "scope":"all","exact":false,"effectiveBy":...,"drained":true,"inFlight":0,
 #  "shards":{"shards":4,"reached":4,"pending":0,"inDoubt":0}}
 ```
@@ -628,8 +628,9 @@ operators and never shown to the agent or logged. Variants:
 
 The agent sees 403 `client_suspended` (not retryable) and, on
 `GET /whoami`, `suspended: { since, until, scope }`. Only an existing
-client can be suspended (404 otherwise); deleting the client ends its
-suspension.
+client can be suspended (404 otherwise). Deleting the client does not
+end its suspension (its token may still be accepted for a moment); a
+client created again under the name starts without one.
 
 **2. See what it did.** Its activity log lists every write it was
 let through, newest first (repeats of the same request without an

@@ -515,7 +515,7 @@
             "$ref": "#/components/parameters/IfMatch"
           },
           {
-            "$ref": "#/components/parameters/IfNoneMatch"
+            "$ref": "#/components/parameters/IfNoneMatchDelete"
           },
           {
             "$ref": "#/components/parameters/Fence"
@@ -1096,7 +1096,7 @@
                         },
                         "version": {
                           "type": ["integer", "null"],
-                          "minimum": 0
+                          "minimum": 1
                         }
                       }
                     }
@@ -2868,7 +2868,8 @@
                         },
                         "ttl": {
                           "type": "integer",
-                          "minimum": 1
+                          "minimum": 1,
+                          "maximum": 315360000
                         },
                         "delete": {
                           "const": true
@@ -3674,7 +3675,7 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           },
           {
-            "$ref": "#/components/parameters/IfMatch"
+            "$ref": "#/components/parameters/BranchIfMatch"
           },
           {
             "$ref": "#/components/parameters/IfNoneMatch"
@@ -3695,13 +3696,9 @@
           "content": {
             "text/plain": {
               "schema": {
-                "type": "string"
-              }
-            },
-            "application/octet-stream": {
-              "schema": {
                 "type": "string",
-                "contentMediaType": "application/octet-stream"
+                "maxLength": 65536,
+                "description": "Text only, at most 64 KiB: a branch holds no binary or large values."
               }
             }
           }
@@ -3791,10 +3788,10 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           },
           {
-            "$ref": "#/components/parameters/IfMatch"
+            "$ref": "#/components/parameters/BranchIfMatch"
           },
           {
-            "$ref": "#/components/parameters/IfNoneMatch"
+            "$ref": "#/components/parameters/IfNoneMatchDelete"
           }
         ],
         "responses": {
@@ -4169,7 +4166,8 @@
                                       },
                                       "ttl": {
                                         "type": "integer",
-                                        "minimum": 1
+                                        "minimum": 1,
+                                        "maximum": 315360000
                                       },
                                       "delete": {
                                         "const": true
@@ -4191,7 +4189,7 @@
                                         "oneOf": [
                                           {
                                             "type": "integer",
-                                            "minimum": 0
+                                            "minimum": 1
                                           },
                                           {
                                             "type": "null"
@@ -4245,7 +4243,8 @@
                                               },
                                               "ttl": {
                                                 "type": "integer",
-                                                "minimum": 1
+                                                "minimum": 1,
+                                                "maximum": 315360000
                                               },
                                               "delete": {
                                                 "const": true
@@ -4267,7 +4266,7 @@
                                                 "oneOf": [
                                                   {
                                                     "type": "integer",
-                                                    "minimum": 0
+                                                    "minimum": 1
                                                   },
                                                   {
                                                     "type": "null"
@@ -4299,7 +4298,12 @@
                                   "properties": {
                                     "transfer": {
                                       "type": "object",
-                                      "required": ["transferId"],
+                                      "required": [
+                                        "transferId",
+                                        "fromAccount",
+                                        "toAccount",
+                                        "amount"
+                                      ],
                                       "additionalProperties": false,
                                       "properties": {
                                         "transferId": {
@@ -4320,7 +4324,7 @@
                                   "additionalProperties": false
                                 }
                               ],
-                              "description": "How the step is undone: `restore` (a key-value step's keys put back; its default), `none` (the last step only), or an explicit action. A compensating transfer's other fields default to the step's reversed."
+                              "description": "How the step is undone: `restore` (its keys put back; the default), `none` (the last step only), or an explicit action. A compensating transfer names every field: a key-value step has no transfer to reverse."
                             }
                           }
                         },
@@ -4356,7 +4360,7 @@
                             "compensation": {
                               "oneOf": [
                                 {
-                                  "enum": ["restore", "none"]
+                                  "const": "none"
                                 },
                                 {
                                   "type": "object",
@@ -4384,7 +4388,8 @@
                                               },
                                               "ttl": {
                                                 "type": "integer",
-                                                "minimum": 1
+                                                "minimum": 1,
+                                                "maximum": 315360000
                                               },
                                               "delete": {
                                                 "const": true
@@ -4406,7 +4411,7 @@
                                                 "oneOf": [
                                                   {
                                                     "type": "integer",
-                                                    "minimum": 0
+                                                    "minimum": 1
                                                   },
                                                   {
                                                     "type": "null"
@@ -4459,7 +4464,7 @@
                                   "additionalProperties": false
                                 }
                               ],
-                              "description": "How the step is undone: `restore` (a key-value step's keys put back; its default), `none` (the last step only), or an explicit action. A compensating transfer's other fields default to the step's reversed."
+                              "description": "How the step is undone: `none` (the last step only), or an explicit action. A compensating transfer's other fields default to the step's reversed."
                             }
                           }
                         }
@@ -4759,6 +4764,23 @@
         "schema": {
           "type": "string",
           "enum": ["true", "false"]
+        }
+      },
+      "BranchIfMatch": {
+        "name": "If-Match",
+        "in": "header",
+        "description": "Write only if the key is still at this version; 412 otherwise. `\"b<n>\"` is the branch's own version of the key (the ETag a read or a write on the branch answers); `\"<n>\"` is the base's version, which rebases the key on it. Exactly one version; not with `If-None-Match`.",
+        "schema": {
+          "type": "string",
+          "pattern": "^\"?b?[0-9]{1,15}\"?$"
+        }
+      },
+      "IfNoneMatchDelete": {
+        "name": "If-None-Match",
+        "in": "header",
+        "description": "`*`: delete only if the key is absent, which deletes nothing; 412 if it exists.",
+        "schema": {
+          "const": "*"
         }
       }
     },
