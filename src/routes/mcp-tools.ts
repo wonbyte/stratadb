@@ -32,7 +32,8 @@ import {
   MIN_CHILD_TTL_SECONDS,
 } from "../worker/delegation";
 import { MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, SEARCH_PATH } from "./search";
-import { MAX_BATCH_KEYS, MAX_ID_BYTES } from "../core/validation";
+import { MAX_BATCH_KEYS, MAX_TRANSFER_MINOR } from "../core/validation";
+import { MAX_CLIENT_NAME_LENGTH } from "../worker/clients";
 import {
   MAX_CHANGES_LIMIT,
   MAX_READ_KEYS,
@@ -328,7 +329,7 @@ const TOOLS: readonly Tool[] = [
         by: {
           type: "string",
           minLength: 1,
-          maxLength: MAX_ID_BYTES,
+          maxLength: MAX_CLIENT_NAME_LENGTH,
           description:
             "Only the changes this client made (a client name, as whoami shows it); the cursor still moves past the others.",
         },
@@ -395,7 +396,7 @@ const TOOLS: readonly Tool[] = [
               key: KEY,
               version: {
                 type: ["integer", "null"],
-                minimum: 0,
+                minimum: 1,
                 description:
                   "The version read; null for a key that was absent.",
               },
@@ -405,6 +406,7 @@ const TOOLS: readonly Tool[] = [
         },
         writes: {
           type: "array",
+          minItems: 1,
           maxItems: MAX_TXN_WRITES,
           items: object(
             {
@@ -513,7 +515,7 @@ const TOOLS: readonly Tool[] = [
   {
     name: "ledger_list_entries",
     title: "List a ledger account's entries",
-    description: `Pages through an account's history, oldest first: at most \`limit\` entries (up to ${MAX_ENTRY_PAGE_SIZE}) after the entry sequence \`after\`.`,
+    description: `Pages through an account's history, oldest first: at most \`limit\` entries (up to ${MAX_ENTRY_PAGE_SIZE}) after the entry sequence \`after\`; the answer's \`nextAfter\` is the next page's \`after\`, null at the end.`,
     inputSchema: object(
       {
         account_id: ID,
@@ -546,7 +548,7 @@ const TOOLS: readonly Tool[] = [
         },
         from_account: ID,
         to_account: ID,
-        amount: { type: "integer", minimum: 1 },
+        amount: { type: "integer", minimum: 1, maximum: MAX_TRANSFER_MINOR },
         dry_run: {
           ...DRY_RUN,
           description:
@@ -961,7 +963,7 @@ const TOOLS: readonly Tool[] = [
         by: {
           type: "string",
           minLength: 1,
-          maxLength: MAX_ID_BYTES,
+          maxLength: MAX_CLIENT_NAME_LENGTH,
           description:
             "With prefix: only the keys this client changed (a client name).",
         },

@@ -48,6 +48,9 @@ import {
 /** Allowed client names: the same shape as caller names (see http.ts). */
 export const CLIENT_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
+/** The longest client name, in characters (as the pattern above says). */
+export const MAX_CLIENT_NAME_LENGTH = 32;
+
 /** The client name of the shared `API_TOKEN`. Not available for clients. */
 export const DEFAULT_CLIENT = "default";
 

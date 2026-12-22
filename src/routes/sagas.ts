@@ -150,7 +150,7 @@ function parseVersion(raw: unknown, limit: number): SagaRead["version"] {
   if (raw === null) {
     return null;
   }
-  if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) {
+  if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1) {
     return raw;
   }
   if (isObject(raw)) {
@@ -169,7 +169,7 @@ function parseVersion(raw: unknown, limit: number): SagaRead["version"] {
     );
   }
   throw invalid(
-    "a read version is a number, null for an absent key, or { step } for the version an earlier step left",
+    "a read version is a positive integer, null for an absent key, or { step } for the version an earlier step left",
   );
 }
 
