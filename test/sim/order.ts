@@ -61,6 +61,10 @@ interface Running extends Callee {
   claimed: boolean;
   /** The timers and calls to other objects it waits for. */
   waitsFor: number;
+  /** The call, or the alarm, of an object that made it, if one did. */
+  readonly caller: Running | undefined;
+  /** The object that made it was aborted: its answer goes nowhere. */
+  orphaned: boolean;
 }
 
 /** A short timer, waiting for its turn on the virtual clock. */
@@ -157,7 +161,8 @@ export class Order {
       configurable: true,
       writable: true,
       value(this: { ctx?: DurableObjectState }, ...args: unknown[]) {
-        const call = claim(this.ctx?.id.name);
+        const name = this.ctx?.id.name;
+        const call = claim(name) ?? alarmOf({ kind, name, method });
         if (call === undefined) {
           return original.apply(this, args);
         }
@@ -247,7 +252,8 @@ export class Order {
   /** Whether a call is at work, not waiting for a timer or another call. */
   private busy(): boolean {
     return (
-      this.faulting > 0 || [...this.running].some((call) => call.waitsFor === 0)
+      this.faulting > 0 ||
+      [...this.running].some((call) => call.waitsFor === 0 && !call.orphaned)
     );
   }
 
@@ -261,7 +267,14 @@ export class Order {
     cut: Cut | null,
     invoke: () => Promise<T>,
   ): Promise<T> {
-    const running: Running = { ...callee, cut, claimed: false, waitsFor: 0 };
+    const running: Running = {
+      ...callee,
+      cut,
+      claimed: false,
+      waitsFor: 0,
+      caller: currentCall.getStore(),
+      orphaned: false,
+    };
     this.running.add(running);
     this.events += 1;
     try {
@@ -317,12 +330,25 @@ export class Order {
     return { settled, call };
   }
 
-  /** Runs an abort: until it is done, no timer fires. */
-  async aborting(abort: () => Promise<void>): Promise<void> {
+  /**
+   * Runs an abort of an object: until it is done, no timer fires. The
+   * calls the object had out are orphaned by it (one of them may have led
+   * to the abort, by calling back): what waited for their answers is gone,
+   * so they stay on record for good, and nothing may wait for them.
+   */
+  async aborting(
+    object: Pick<Callee, "kind" | "name">,
+    abort: () => Promise<void>,
+  ): Promise<void> {
     this.faulting += 1;
     try {
       await abort();
     } finally {
+      for (const call of this.running) {
+        const { caller } = call;
+        call.orphaned ||=
+          caller?.kind === object.kind && caller.name === object.name;
+      }
       this.faulting -= 1;
     }
   }
@@ -360,7 +386,8 @@ export class Order {
    * Waits, in a sequential run, for work that outlived the request or the
    * alarm that started it: a Promise.all answers at its first failure, and
    * the calls beside that one go on. A timer that never fires was set by an
-   * object aborted since: it is forgotten.
+   * object aborted since: it is forgotten, and so is a call such an object
+   * made.
    */
   async leftovers(): Promise<void> {
     if (!this.sequential) {
@@ -375,6 +402,11 @@ export class Order {
       seen = this.events;
     }
     this.timers.clear();
+    for (const call of this.running) {
+      if (call.orphaned) {
+        this.running.delete(call);
+      }
+    }
   }
 
   private nothingLeft(): boolean {
@@ -395,6 +427,31 @@ async function sendFromCut(
   cut.reached = true;
   // Never answered: the abort ends the caller.
   return new Promise<never>(() => undefined);
+}
+
+/**
+ * The alarm an object starts, which no call into it is on record for, so
+ * that the calls it makes have a caller; undefined for any other method.
+ */
+function alarmOf(callee: {
+  kind: Kind;
+  name: string | undefined;
+  method: string;
+}): Running | undefined {
+  const { kind, name, method } = callee;
+  if (method !== "alarm" || name === undefined) {
+    return undefined;
+  }
+  return {
+    kind,
+    name,
+    method,
+    cut: null,
+    claimed: true,
+    waitsFor: 0,
+    caller: undefined,
+    orphaned: false,
+  };
 }
 
 type Method = (...args: unknown[]) => unknown;

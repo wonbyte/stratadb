@@ -681,7 +681,7 @@ export class World {
    */
   async abort(kind: Kind, name: string): Promise<void> {
     this.noteName(kind, name);
-    await this.order.aborting(async () => {
+    await this.order.aborting({ kind, name }, async () => {
       try {
         await runInDurableObject(realStub(kind, name), (_instance, state) => {
           state.abort("sim: evicted");

@@ -58,6 +58,19 @@ function valueOf<T>(result: Result<T>): T {
   return result.value;
 }
 
+/**
+ * A shard that takes no snapshot by itself. Its alarm takes the first one
+ * about a second after the first write, so a test about which snapshots
+ * there are would depend on how long the machine took to get to it.
+ */
+async function freshShardWithoutSnapshots(): Promise<ShardStub> {
+  const shard = await freshShard();
+  await runInDurableObject(shard, (instance: Shard) => {
+    Object.assign(instance, { snapshotDue: () => false });
+  });
+  return shard;
+}
+
 /** The name a shard stub was created with (its prefix in the bucket). */
 async function nameOf(shard: ShardStub): Promise<string> {
   return (await shard.backupStatus()).shard;
@@ -386,7 +399,7 @@ describe("log shipping", () => {
 
 describe("rebuilding a shard from R2 alone", () => {
   it("matches the original exactly, from the log only", async () => {
-    const shard = await freshShard();
+    const shard = await freshShardWithoutSnapshots();
     await writeMixedData(shard, "r1");
     await shard.flushLog();
 
@@ -398,7 +411,7 @@ describe("rebuilding a shard from R2 alone", () => {
   });
 
   it("matches the original exactly, from a snapshot plus the log after it", async () => {
-    const shard = await freshShard();
+    const shard = await freshShardWithoutSnapshots();
     await writeMixedData(shard, "r1");
     const manifest = valueOf(await shard.takeSnapshot());
     await writeMixedData(shard, "r2");
@@ -581,7 +594,7 @@ describe("point-in-time restore", () => {
   });
 
   it("uses only a snapshot that ended before the target", async () => {
-    const shard = await freshShard();
+    const shard = await freshShardWithoutSnapshots();
     await writeMixedData(shard, "r1");
     const early = valueOf(await shard.takeSnapshot());
     await writeMixedData(shard, "r2");
@@ -626,7 +639,7 @@ describe("point-in-time restore", () => {
 
 describe("snapshots", () => {
   it("records start and end LSNs and is listed once complete", async () => {
-    const shard = await freshShard();
+    const shard = await freshShardWithoutSnapshots();
     await writeMixedData(shard, "r1");
     const manifest = valueOf(await shard.takeSnapshot());
     expect(manifest.endLsn).toBeGreaterThanOrEqual(manifest.startLsn);
@@ -641,7 +654,7 @@ describe("snapshots", () => {
   });
 
   it("ignores a snapshot that has no manifest (it never completed)", async () => {
-    const shard = await freshShard();
+    const shard = await freshShardWithoutSnapshots();
     await writeMixedData(shard, "r1");
     const manifest = valueOf(await shard.takeSnapshot());
     await shard.flushLog();
@@ -658,7 +671,7 @@ describe("snapshots", () => {
   });
 
   it("gives every snapshot its own directory, even at the same LSN", async () => {
-    const shard = await freshShard();
+    const shard = await freshShardWithoutSnapshots();
     await writeMixedData(shard, "r1");
     await shard.flushLog();
     const first = valueOf(await shard.takeSnapshot());
@@ -672,7 +685,7 @@ describe("snapshots", () => {
   });
 
   it("refuses a second snapshot while one is running", async () => {
-    const shard = await freshShard();
+    const shard = await freshShardWithoutSnapshots();
     await writeMixedData(shard, "r1");
     const results = await Promise.all([
       shard.takeSnapshot(),
@@ -746,7 +759,7 @@ describe("snapshots", () => {
   });
 
   it("finishes an unfinished snapshot when one is asked for", async () => {
-    const shard = await freshShard();
+    const shard = await freshShardWithoutSnapshots();
     await writeMixedData(shard, "r1");
     const name = await nameOf(shard);
     await runInDurableObject(shard, (_instance: Shard, state) =>
@@ -1102,7 +1115,7 @@ describe("restore safety", () => {
   });
 
   it("reports a missing snapshot part as an incomplete backup", async () => {
-    const shard = await freshShard();
+    const shard = await freshShardWithoutSnapshots();
     await writeMixedData(shard, "r1");
     const manifest = valueOf(await shard.takeSnapshot());
     await shard.flushLog();
@@ -1114,7 +1127,7 @@ describe("restore safety", () => {
   });
 
   it("reports a malformed snapshot part as an incomplete backup", async () => {
-    const shard = await freshShard();
+    const shard = await freshShardWithoutSnapshots();
     await writeMixedData(shard, "r1");
     const manifest = valueOf(await shard.takeSnapshot());
     await shard.flushLog();
@@ -1127,7 +1140,7 @@ describe("restore safety", () => {
   });
 
   it("reports a snapshot part missing rows as an incomplete backup", async () => {
-    const shard = await freshShard();
+    const shard = await freshShardWithoutSnapshots();
     await writeMixedData(shard, "r1");
     const manifest = valueOf(await shard.takeSnapshot());
     await shard.flushLog();
