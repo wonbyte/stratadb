@@ -1183,18 +1183,26 @@ which tries every behavior of each and reports the shortest one that breaks
 what must hold. Each file says in its header what it covers, what must hold
 and what it leaves out, and puts a model of the bug a fix closed (expected
 to fail) next to the model of the code as it is (expected to pass). A
-model named `proved` (in `alarm-kept`, `promotion-commit` and
-`transfer-paths`) leaves a constant unbound, and spock proves its
-invariants by induction for every value of it, not by search at one size.
+model named `proved` (in `alarm-kept`, `promotion-commit`,
+`transfer-paths`, `queue`, `lease` and `kv-idempotency`) leaves a constant
+or a type unbound, and spock proves its invariants by induction for every
+value of it, not by search at one size; where the invariants alone do not
+carry the induction, the spec states the stronger one that does
+(`inductive`). A proof covers no liveness property: those stay with the
+searched models.
 
-A model can drift from the code it describes. For leases the check ties
-the two: `test/kv/lease-trace.test.ts` runs the real lease rules step by
-step with time injected and records each run, the recorded runs are
-committed under `specs/traces/lease/`, and `spock trace` checks that each
-is a behavior of `specs/lease.spock` (model `traced`). The test fails when
-the code no longer runs as recorded, and spock fails when a recorded run
-is one the model does not have. Not recorded: the sweep, a backup and a
-promotion.
+A model can drift from the code it describes. For leases, queues and the
+idempotency-key rules the check ties the two: a test
+(`test/kv/lease-trace.test.ts`, `queue-trace.test.ts`,
+`idempotency-trace.test.ts`) runs the real rules step by step with time
+injected and records each run, the recorded runs are committed under
+`specs/traces/`, and `spock trace` checks that each is a behavior of its
+spec's model `traced`, and that together they take every action named in
+`scripts/spock.sh`. The test fails when the code no longer runs as
+recorded, and spock fails when a recorded run is one the model does not
+have. Not recorded: for leases the sweep, a backup and a promotion; for
+the idempotency key a coordinator's crash, and the coordinator's own
+steps, which are the test's (the shard's are the real code).
 
 The files:
 
