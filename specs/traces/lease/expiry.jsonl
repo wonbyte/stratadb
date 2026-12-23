@@ -1,0 +1,9 @@
+{"action":"State::init","state":{"known":[["A","None"],["B","None"]],"now":0,"row":"None"}}
+{"action":"State::acquire","args":["A"],"state":{"known":[["A",{"Some":1}],["B","None"]],"now":0,"row":{"Some":{"expires":1,"holder":"A","token":1}}}}
+{"action":"State::write","args":["A"],"state":{"known":[["A",{"Some":1}],["B","None"]],"now":0,"row":{"Some":{"expires":1,"holder":"A","token":1}}}}
+{"action":"State::tick","state":{"known":[["A",{"Some":1}],["B","None"]],"now":1,"row":{"Some":{"expires":1,"holder":"A","token":1}}}}
+{"action":"State::write","args":["A"],"state":{"known":[["A","None"],["B","None"]],"now":1,"row":{"Some":{"expires":1,"holder":"A","token":1}}}}
+{"action":"State::acquire","args":["B"],"state":{"known":[["A","None"],["B",{"Some":2}]],"now":1,"row":{"Some":{"expires":2,"holder":"B","token":2}}}}
+{"action":"State::renew","args":["B"],"state":{"known":[["A","None"],["B",{"Some":2}]],"now":1,"row":{"Some":{"expires":2,"holder":"B","token":2}}}}
+{"action":"State::write","args":["B"],"state":{"known":[["A","None"],["B",{"Some":2}]],"now":1,"row":{"Some":{"expires":2,"holder":"B","token":2}}}}
+{"action":"State::release","args":["B"],"state":{"known":[["A","None"],["B","None"]],"now":1,"row":"None"}}

@@ -168,3 +168,16 @@ model slots_check_alone_stuck {
     invariants = [];
     expect = property(State::ends);
 }
+
+// The same for any number of changes to the placements: PLACEMENTS is
+// left unbound, so `spock check` proves purge_after_copies by induction
+// (spock prove), not by search. (A proof covers no liveness: `ends` stays
+// with `fixed`.)
+model proved {
+    const PLACEMENTS_REFUSED = true;
+    const COMMIT_CHECKS_SLOTS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::purge_after_copies];
+    deadlock = false;
+}

@@ -757,7 +757,8 @@ and the docs site do not ship in the Worker.
     `requireFence`, `endLeases`), `src/kv/keyed.ts` `nextSeq`, `src/shard/data-rpcs.ts`,
     `src/shard/promotion.ts` `adoptSlots`, `src/routes/leases.ts` `fenceOf`; modelled in
     `specs/lease.spock` (a token per lease reset after a sweep, `token_reset_after_expiry`; a fence blind to
-    expiry, `unfenced_write_after_expiry`; a promotion without the jump or keeping the leases); checked by
+    expiry, `unfenced_write_after_expiry`; a promotion without the jump or keeping the leases), against
+    which `spock trace` checks recorded runs of the real rules (test/kv/lease-trace.test.ts); checked by
     semguard `scoped-data-routes` (the lease and queue routes check the scope first),
     `data-routes-call-allowed-rpcs` and `idempotent-retries` (every lease and queue write is keyed, so the
     router's retries replay), and `no-await-in-transactionSync`.

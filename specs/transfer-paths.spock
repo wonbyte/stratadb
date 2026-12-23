@@ -339,3 +339,14 @@ model reapplied {
     const NAIVE = true;
     expect = invariant(State::once);
 }
+
+// The same for any number of attempts: ATTEMPTS is left unbound, so
+// `spock check` proves `once` by induction (spock prove), not by search.
+model proved {
+    const HEAL = true;
+    const NAIVE = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::once];
+    deadlock = false;
+}

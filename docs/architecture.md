@@ -1182,7 +1182,21 @@ The models in `specs/` are checked by [spock](https://spock.leostera.dev),
 which tries every behavior of each and reports the shortest one that breaks
 what must hold. Each file says in its header what it covers, what must hold
 and what it leaves out, and puts a model of the bug a fix closed (expected
-to fail) next to the model of the code as it is (expected to pass):
+to fail) next to the model of the code as it is (expected to pass). A
+model named `proved` (in `alarm-kept`, `promotion-commit` and
+`transfer-paths`) leaves a constant unbound, and spock proves its
+invariants by induction for every value of it, not by search at one size.
+
+A model can drift from the code it describes. For leases the check ties
+the two: `test/kv/lease-trace.test.ts` runs the real lease rules step by
+step with time injected and records each run, the recorded runs are
+committed under `specs/traces/lease/`, and `spock trace` checks that each
+is a behavior of `specs/lease.spock` (model `traced`). The test fails when
+the code no longer runs as recorded, and spock fails when a recorded run
+is one the model does not have. Not recorded: the sweep, a backup and a
+promotion.
+
+The files:
 
 | File                             | Covers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Bug models                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

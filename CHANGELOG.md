@@ -10,6 +10,13 @@ changes.
 
 ### Unreleased
 
+- Checks: three models are now proved by induction for every value of
+  a constant, not searched at one size (`proved` in
+  `specs/alarm-kept.spock`, `promotion-commit.spock` and
+  `transfer-paths.spock`); and the real lease rules are checked against
+  their model: `test/kv/lease-trace.test.ts` records runs of them,
+  committed under `specs/traces/lease/`, which `spock trace` checks
+  against `specs/lease.spock`.
 - Checks: spock 0.19.0 (was 0.18.0), pinned by SHA-256 in
   `scripts/tool.sh`; every model passes unchanged. New models of bugs
   fixed since: a lease or queue call recorded under a prepared
