@@ -129,6 +129,10 @@ struct State {
     misrouted: Bool,
 }
 
+fn bounds() -> Bool {
+    WRITES >= 0 && MIGRATIONS >= 0
+}
+
 impl State {
     action init() -> State {
         State {
@@ -308,6 +312,36 @@ impl State {
 
     // ---- What must hold -------------------------------------------------------
 
+    // What makes the three below inductive (for `proved`): what each shard
+    // holds and refuses at each step of the move, and that until the
+    // commit B's copy of P is A's row unless a change is recorded.
+    fn carve_follows_the_move(self) -> Bool {
+        let copied = self.dirty || self.val[B][P] == self.val[A][P];
+        self.no_write_lost()
+        && !self.misrouted
+        && (self.carve == Exporting || self.carve == Released ==> self.guarded)
+        && match self.st {
+            Idle => if self.committed {
+                self.carve == Released && self.hold == Serving
+            } else {
+                self.carve == NoCarve && self.hold == NoHold
+            },
+            Pending => !self.committed && self.carve == NoCarve && self.hold == NoHold,
+            Live => !self.committed && self.carve == Tracking && self.hold == Importing,
+            Freezing => !self.committed
+            && self.carve == Tracking
+            && self.hold == Importing
+            && copied,
+            Frozen => !self.committed
+            && self.carve == Exporting
+            && self.hold == Importing
+            && copied,
+            Committed => self.committed && self.carve == Exporting && self.hold == Importing,
+            Activated => self.committed && self.carve == Exporting && self.hold == Serving,
+            Aborting => !self.committed && self.carve != Released && self.hold != Serving,
+        }
+    }
+
     fn no_write_lost(self) -> Bool {
         all k: Key {
             self.val[self.holder(k)][k] == self.latest[k]
@@ -377,4 +411,25 @@ model no_guards {
     const GUARDS = false;
     invariants = [State::writes_at_owner];
     expect = invariant(State::writes_at_owner);
+}
+
+// The same for any number of writes and of migrations: WRITES and
+// MIGRATIONS are left unbound, so spock proves the invariants by
+// induction, with `carve_follows_the_move` to carry it.
+model proved {
+    const OLD = true;
+    const TRACK_CHANGES = true;
+    const FREEZE = true;
+    const RESTRICTION_CHECK = true;
+    const GUARDS = true;
+    assumptions = [bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_write_lost,
+        State::one_owner,
+        State::writes_at_owner,
+    ];
+    inductive = [State::carve_follows_the_move];
+    deadlock = false;
 }

@@ -39,16 +39,12 @@ type Txn;
 const FROM: Map<Txn, Shard>;
 const TO: Map<Txn, Shard>;
 // The fixes: advance copies to close the cut, as many rounds as it takes
-// (MAX_CLOSURE_ROUNDS), and settle a hold by its other side instead of
+// (None; the code gives up after MAX_CLOSURE_ROUNDS, and the audit then
+// refuses the copies), and settle a hold by its other side instead of
 // releasing every hold.
 const CLOSE_CUT: Bool;
-const ROUNDS: Int;
+const ROUNDS: Option<Int>;
 const SETTLE_BY_OTHER_SIDE: Bool;
-
-type Event =
-    | Hold(Txn)
-    | Leg(Txn)
-    | Release(Txn)
 
 type Phase =
     | Preparing
@@ -61,37 +57,54 @@ type Side =
     | Held
     | Applied
 
+type Restore =
+// The cluster runs; no restore yet.
+    | Live
+    // closeCut, after so many rounds.
+    | Closing(Int)
+    // Settled: each transfer's side in each copy.
+    | Settled(Map<(Txn, Shard), Side>)
+
 struct State {
-    logs: Map<Shard, Seq<Event>>,
+    // Each shard's log: how many rows it has, and where in it each
+    // transfer's hold is, and its end (its committed leg, or its release,
+    // as the transfer was decided).
+    len: Map<Shard, Int>,
+    hold: Map<(Txn, Shard), Option<Int>>,
+    end: Map<(Txn, Shard), Option<Int>>,
     phase: Map<Txn, Phase>,
-    // Shards that prepared (hold logged), refused, and finished.
-    yes: Map<Txn, Set<Shard>>,
+    // Shards that refused to prepare.
     no: Map<Txn, Set<Shard>>,
-    done: Map<Txn, Set<Shard>>,
-    // The copies after a restore: each transfer's side in each.
-    restored: Option<Map<(Txn, Shard), Side>>,
+    // How many rows of its shard's log each copy holds.
+    cuts: Map<Shard, Int>,
+    restore: Restore,
+}
+
+fn two_shards() -> Bool {
+    FROM.keys() == {t for t: Txn}
+    && TO.keys() == {t for t: Txn}
+    && all t: Txn {
+        FROM[t] != TO[t]
+    }
 }
 
 impl State {
     action init() -> State {
         State {
-            logs: {s -> [] for s: Shard},
+            len: {s -> 0 for s: Shard},
+            hold: {(t, s) -> None for t: Txn, s: Shard},
+            end: {(t, s) -> None for t: Txn, s: Shard},
             phase: {t -> Preparing for t: Txn},
-            yes: {t -> {} for t: Txn},
             no: {t -> {} for t: Txn},
-            done: {t -> {} for t: Txn},
-            restored: None,
+            cuts: {s -> 0 for s: Shard},
+            restore: Live,
         }
-    }
-
-    fn log(self, s: Shard, e: Event) -> Map<Shard, Seq<Event>> {
-        self.logs.update(s, self.logs[s].push(e))
     }
 
     // ---- The transfers, live ------------------------------------------------
 
-    fn parties(t: Txn) -> Set<Shard> {
-        {FROM[t], TO[t]}
+    fn party(t: Txn, s: Shard) -> Bool {
+        s == FROM[t] || s == TO[t]
     }
 
     fn counterpart(t: Txn, s: Shard) -> Shard {
@@ -99,14 +112,14 @@ impl State {
     }
 
     action prepare(self, t: Txn, s: Shard) -> State {
-        require self.phase[t] == Preparing;
-        require s in State::parties(t);
-        require !(s in self.yes[t]) && !(s in self.no[t]);
+        require self.restore == Live && self.phase[t] == Preparing;
+        require State::party(t, s);
+        require self.hold[(t, s)] == None && !(s in self.no[t]);
         any {
             Self {
                 ..self,
-                logs: self.log(s, Hold(t)),
-                yes: self.yes.update(t, self.yes[t] | {s}),
+                hold: self.hold.update((t, s), Some(self.len[s])),
+                len: self.len.update(s, self.len[s] + 1),
             },
             Self {
                 ..self,
@@ -116,128 +129,147 @@ impl State {
     }
 
     action decide(self, t: Txn) -> State {
-        require self.phase[t] == Preparing;
-        if self.yes[t] == State::parties(t) {
-            any {
+        require self.restore == Live && self.phase[t] == Preparing;
+        any {
+            {
+                require self.hold[(t, FROM[t])] != None && self.hold[(t, TO[t])] != None;
                 Self {
                     ..self,
                     phase: self.phase.update(t, Committing),
-                },
-                // Given up: a reply was lost.
-                Self {
-                    ..self,
-                    phase: self.phase.update(t, Aborting),
-                },
-            }
-        } else {
+                }
+            },
+            // A refusal, or given up: a reply was lost.
             Self {
                 ..self,
                 phase: self.phase.update(t, Aborting),
-            }
+            },
         }
     }
 
+    // The shard's hold becomes a committed leg, or is released.
     action finish(self, t: Txn, s: Shard) -> State {
-        require !(s in self.done[t]);
-        require s in self.yes[t];
-        require self.phase[t] != Preparing;
-        let e = if self.phase[t] == Committing { Leg(t) } else { Release(t) };
+        require self.restore == Live && self.phase[t] != Preparing;
+        require self.hold[(t, s)] != None && self.end[(t, s)] == None;
         Self {
             ..self,
-            logs: self.log(s, e),
-            done: self.done.update(t, self.done[t] | {s}),
+            end: self.end.update((t, s), Some(self.len[s])),
+            len: self.len.update(s, self.len[s] + 1),
         }
     }
 
     // ---- The restore --------------------------------------------------------
 
-    // A copy of `s` stopped after `cut` records: its side of `t`.
-    fn side(self, s: Shard, cut: Int, t: Txn) -> Side {
-        self.side_upto(s, cut, t, 0, Nothing)
+    // The restore's time by the clock of `s`: its copy will hold the log as
+    // it is now. At any moment, so the copies stop at unrelated points.
+    action stop_copy(self, s: Shard) -> State {
+        require self.restore == Live && self.cuts[s] != self.len[s];
+        Self {
+            ..self,
+            cuts: self.cuts.update(s, self.len[s]),
+        }
     }
 
-    fn side_upto(self, s: Shard, cut: Int, t: Txn, i: Int, acc: Side) -> Side {
-        if i >= cut {
-            acc
+    // A transfer's side in the copy of `s`.
+    fn side(self, t: Txn, s: Shard) -> Side {
+        let ended = match self.end[(t, s)] {
+            Some(e) => e < self.cuts[s],
+            None => false,
+        };
+        let held = match self.hold[(t, s)] {
+            Some(h) => h < self.cuts[s],
+            None => false,
+        };
+        if ended {
+            if self.phase[t] == Committing { Applied } else { Nothing }
+        } else if held {
+            Held
         } else {
-            let next = match self.logs[s][i] {
-                Hold(u) => if u == t { Held } else { acc },
-                Leg(u) => if u == t { Applied } else { acc },
-                Release(u) => if u == t { Nothing } else { acc },
-            };
-            self.side_upto(s, cut, t, i + 1, next)
+            Nothing
         }
     }
 
     // Whether the copy of the other shard of `t` shows it committed.
-    fn committed_elsewhere(self, cuts: Map<Shard, Int>, t: Txn, s: Shard) -> Bool {
-        let o = State::counterpart(t, s);
-        self.side(o, cuts[o], t) == Applied
+    fn committed_elsewhere(self, t: Txn, s: Shard) -> Bool {
+        self.side(t, State::counterpart(t, s)) == Applied
     }
 
-    // Where closeCut moves copy `s`: just past the earliest row, after its
-    // cut, of a side whose other side the other copy shows committed and
-    // that the copy does not hold yet.
-    fn target(self, cuts: Map<Shard, Int>, s: Shard) -> Int {
-        let wanted = {
-            i + 1 for i in 0..self.logs[s].len() if i >= cuts[s]
-            && (
-                match self.logs[s][i] {
-                    Hold(t) => self.committed_elsewhere(cuts, t, s)
-                    && self.side(s, cuts[s], t) == Nothing,
-                    Leg(t) => self.committed_elsewhere(cuts, t, s)
-                    && self.side(s, cuts[s], t) == Nothing,
-                    Release(_) => false,
-                }
-            )
+    // Whether closeCut looks for t's side in the log of `s`: the other copy
+    // shows it committed, and this one does not hold it yet.
+    fn wanted(self, t: Txn, s: Shard) -> Bool {
+        self.hold[(t, s)] != None && self.committed_elsewhere(t, s) && self.side(t, s) == Nothing
+    }
+
+    // Where closeCut moves copy `s`: just past the earliest row wanted (a
+    // side's hold comes before its leg).
+    fn target(self, s: Shard) -> Int {
+        let rows = {
+            match self.hold[(t, s)] {
+                Some(h) => h + 1,
+                None => 0,
+            } for t: Txn if self.wanted(t, s)
         };
-        if wanted.len() == 0 { cuts[s] } else { wanted.min() }
+        if rows == {} { self.cuts[s] } else { rows.min() }
     }
 
-    fn close(self, cuts: Map<Shard, Int>, rounds: Int) -> Map<Shard, Int> {
-        let moved = {s -> self.target(cuts, s) for s: Shard};
-        if moved == cuts || rounds == 0 { cuts } else { self.close(moved, rounds - 1) }
-    }
-
-    fn settle(self, cuts: Map<Shard, Int>) -> Map<(Txn, Shard), Side> {
-        {
-            (t, s) -> (
-                match self.side(s, cuts[s], t) {
-                    Held => if SETTLE_BY_OTHER_SIDE && self.committed_elsewhere(cuts, t, s) {
-                        Applied
-                    } else {
-                        Nothing
-                    },
-                    other => other,
-                }
-            ) for t: Txn,
-            s: Shard
+    fn closed(self) -> Bool {
+        all t: Txn,
+        s: Shard {
+            !self.wanted(t, s)
         }
     }
 
-    // Each copy stops at any point of its log.
-    action restore(self) -> State {
-        require self.restored == None;
-        let shards = {s -> 0 for s: Shard}.keys();
-        let cuts = one_of(
-            {
-                m for m in maps(shards, 0..=4) if all s: Shard {
-                    m[s] <= self.logs[s].len()
-                }
-            }
-        );
-        let closed = if CLOSE_CUT { self.close(cuts, ROUNDS) } else { cuts };
+    action restore_begin(self) -> State {
+        require self.restore == Live;
         Self {
             ..self,
-            restored: Some(self.settle(closed)),
+            restore: Closing(0),
+        }
+    }
+
+    action close_round(self) -> State {
+        require let Closing(n) = self.restore;
+        require CLOSE_CUT && ROUNDS != Some(n) && !self.closed();
+        Self {
+            ..self,
+            cuts: {s -> self.target(s) for s: Shard},
+            restore: Closing(n + 1),
+        }
+    }
+
+    action settle(self) -> State {
+        require let Closing(n) = self.restore;
+        require !CLOSE_CUT || ROUNDS == Some(n) || self.closed();
+        Self {
+            ..self,
+            restore:
+                Settled(
+                    {
+                        (t, s) -> (
+                            match self.side(t, s) {
+                                Held => if SETTLE_BY_OTHER_SIDE && self.committed_elsewhere(t, s) {
+                                    Applied
+                                } else {
+                                    Nothing
+                                },
+                                other => other,
+                            }
+                        ) for t: Txn,
+                        s: Shard
+                    }
+                ),
         }
     }
 
     action next(self) -> State {
         any {
-            self.restore(),
+            self.restore_begin(),
+            self.close_round(),
+            self.settle(),
             any t: Txn {
                 self.decide(t)
+            },
+            any s: Shard {
+                self.stop_copy(s)
             },
             any t: Txn,
             s: Shard { self.prepare(t, s), self.finish(t, s) },
@@ -246,12 +278,43 @@ impl State {
 
     // ---- What must hold -----------------------------------------------------
 
+    // What makes it inductive (for `proved`): a transfer decided to commit
+    // has its hold in both logs, and an end comes after its hold.
+    fn logged_in_order(self) -> Bool {
+        self.copies_consistent()
+        && (
+            all t: Txn,
+            s: Shard {
+                match self.hold[(t, s)] {
+                    None => true,
+                    Some(h) => h < self.len[s],
+                }
+            }
+        )
+        && all t: Txn {
+            (
+                self.phase[t] == Committing
+                ==> self.hold[(t, FROM[t])] != None && self.hold[(t, TO[t])] != None
+            )
+            && all s: Shard {
+                match self.end[(t, s)] {
+                    None => true,
+                    Some(e) => self.phase[t] != Preparing
+                    && match self.hold[(t, s)] {
+                        None => false,
+                        Some(h) => h < e,
+                    },
+                }
+            }
+        }
+    }
+
     fn copies_consistent(self) -> Bool {
-        match self.restored {
-            None => true,
-            Some(m) => all t: Txn {
+        match self.restore {
+            Settled(m) => all t: Txn {
                 m[(t, FROM[t])] != Held && m[(t, TO[t])] != Held && m[(t, FROM[t])] == m[(t, TO[t])]
             },
+            _ => true,
         }
     }
 }
@@ -263,7 +326,7 @@ model fixed {
     const FROM = {t1 -> a, t2 -> a};
     const TO = {t1 -> b, t2 -> c};
     const CLOSE_CUT = true;
-    const ROUNDS = 8;
+    const ROUNDS = None;
     const SETTLE_BY_OTHER_SIDE = true;
     init = State::init;
     next = State::next;
@@ -285,7 +348,7 @@ model no_close {
 // before preparing; a second round would advance b.
 model one_round {
     ..fixed;
-    const ROUNDS = 1;
+    const ROUNDS = Some(1);
     expect = invariant(State::copies_consistent);
 }
 

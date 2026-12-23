@@ -123,6 +123,10 @@ struct State {
     crashes: Int,
 }
 
+fn bounds() -> Bool {
+    STEPS >= 1
+}
+
 impl State {
     action init() -> State {
         State {
@@ -455,6 +459,37 @@ impl State {
 
     // ---- What must hold -----------------------------------------------------
 
+    // What makes the seven below inductive (for `proved`): what each
+    // step's state says of its action and its compensation, that an
+    // effect without its record is of a step past the resend limit, and
+    // the phases a step can be compensated in.
+    fn steps_say_what_landed(self) -> Bool {
+        self.stuck_visible()
+        && (
+            self.phase == Compensated
+            ==> all j: Ix {
+                !self.standing(j)
+            }
+        )
+        && all i: Ix {
+            let s = self.step[i];
+            self.applied[i] <= 1
+            && self.undone[i] == (if self.comp_recorded[i] { 1 } else { 0 })
+            && (self.recorded[i] ==> self.applied[i] == 1)
+            && (self.applied[i] == 1 && !self.aged[i] ==> self.recorded[i])
+            && (self.refused[i] ==> s == Failed)
+            && (self.phase == Completed ==> s == Done)
+            && match s {
+                Pending => self.applied[i] == 0 && self.undone[i] == 0 && !self.aged[i],
+                Running => self.undone[i] == 0 && (self.applied[i] == 1 ==> self.tried[i]),
+                Done => self.applied[i] == 1 && self.undone[i] == 0,
+                Failed => self.applied[i] == 0 && self.undone[i] == 0 && self.phase != Forward,
+                Comping => self.applied[i] == 1 && self.phase != Forward,
+                Undone => self.applied[i] == 1 && self.undone[i] == 1 && self.phase != Forward,
+            }
+        }
+    }
+
     fn applied_at_most_once(self) -> Bool {
         all j: Ix {
             self.applied[j] <= 1
@@ -509,6 +544,30 @@ impl State {
     }
 }
 
+// No sign of trouble yet: no compensation has failed, no step has gone
+// without an answer, and none has been in doubt for a day.
+fn no_trouble() -> Temporal {
+    always(
+        fn(s: State) {
+            s.tries == 0
+            && all i: Ix {
+                !s.tried[i] && !s.aged[i]
+            }
+        }
+    )
+}
+
+fn never_stuck() -> Temporal {
+    always(fn(s: State) { s.phase != Stuck })
+}
+
+// A saga is stuck only once trouble has shown in an earlier step: never at
+// the first failure itself, which a plain `no_trouble() ==> never_stuck()`
+// would let pass.
+fn stuck_after_trouble() -> Temporal {
+    guarantees(no_trouble(), never_stuck())
+}
+
 // Two steps, two faults, one refusal, one eviction; stuck after two failed
 // compensations.
 model fixed {
@@ -533,7 +592,10 @@ model fixed {
         State::stuck_visible,
         State::refusal_fails_step,
     ];
-    properties = [State::ends];
+    properties = [
+        State::ends,
+        stuck_after_trouble,
+    ];
     fairness = [weakly_fair(fn(s: State) { s.work() })];
     deadlock = false;
 }
@@ -595,4 +657,40 @@ model thrown_refusal_in_doubt {
     invariants = [State::refusal_fails_step];
     properties = [];
     expect = invariant(State::refusal_fails_step);
+}
+
+// Stuck at the first compensation that fails: it is not retried, though the
+// failure may have been one lost call.
+model stuck_at_first_failure {
+    ..fixed;
+    const MAX_TRIES = 1;
+    invariants = [];
+    properties = [stuck_after_trouble];
+    expect = property(stuck_after_trouble);
+}
+
+// The same for any number of steps, faults, refusals, evictions and
+// tries: all left unbound, so spock proves the invariants by induction,
+// with `steps_say_what_landed` to carry it. (A proof covers no liveness:
+// `ends` stays with `fixed`.)
+model proved {
+    const IDEMPOTENT = true;
+    const IN_DOUBT_WAITS = true;
+    const DURABLE_PHASE = true;
+    const RESEND_LIMIT = true;
+    const THROWN_REFUSAL_READ = true;
+    assumptions = [bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::applied_at_most_once,
+        State::undone_at_most_once,
+        State::failed_applied_nothing,
+        State::completed_applied_all,
+        State::compensated_undid_all,
+        State::stuck_visible,
+        State::refusal_fails_step,
+    ];
+    inductive = [State::steps_say_what_landed];
+    deadlock = false;
 }

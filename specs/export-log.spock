@@ -94,9 +94,11 @@
 //
 // Abstracted away: row contents and which tables a record belongs to (every record is exported;
 // internal tables and physical removals only move the cursor further, like a sent record),
-// transactions (one record each), byte budgets (a batch is up to BATCH records; the cap's byte
+// transactions (one record each), byte budgets (a batch or a segment is any number of records,
+// at least one; the cap's byte
 // bound is a second way past CAP, with the same rule), the R2 segments per alarm run (one; more
-// repeats it), the export's per-run budget and the prompt re-arm (they change how soon, not what,
+// repeats it), how many records a batch or a segment holds (any number, at least one), the
+// export's per-run budget and the prompt re-arm (they change how soon, not what,
 // is sent), snapshots and pruning (backup-restore.spock), the promotion's own records (the export
 // passes over them as over an import), promotion markers (records sent with the batch that reaches
 // their LSN), the export's retry backoff (it only delays the next try; a failure in this instance
@@ -107,12 +109,8 @@
 // records carry a natural key for that).
 
 const MAX_LSN: Int;
-// Records per R2 segment and per send.
-const BATCH: Int;
 // EXPORT_BATCHES_PER_ALARM.
 const BATCHES: Int;
-// EXPORT_BACKLOG_MAX_RECORDS.
-const CAP: Int;
 // Failed or cut-short puts and sends, in all.
 const FAULTS: Int;
 // Deploys that add or remove the binding.
@@ -138,13 +136,19 @@ type Variant =
 
 type Lsn = 1..=MAX_LSN;
 
+// The records of an R2 segment or of a send, and the last of them.
+struct Batch {
+    records: Set<Int>,
+    last: Int,
+}
+
 // Where the alarm's run stands.
 type Pc =
     | Idle
     | Ship
-    | Putting(Set<Int>)
+    | Putting(Batch)
     | Export(Int)
-    | Sending(Set<Int>, Int)
+    | Sending(Batch, Int)
     | Finish
 
 struct State {
@@ -177,7 +181,7 @@ struct State {
     gap_found: Bool,
     pc: Pc,
     // A flushLog's put under the shipping lock.
-    flush: Option<Set<Int>>,
+    flush: Option<Batch>,
     faults: Int,
     deploys: Int,
     copy: Bool,
@@ -191,10 +195,25 @@ fn min(a: Int, b: Int) -> Int {
     if a < b { a } else { b }
 }
 
-// The oldest `BATCH` records of `s` above `after` (readLogAfter).
-fn first_after(s: Set<Int>, after: Int) -> Set<Int> {
-    let above = {r for r in s if r > after};
-    {r for r in above if {q for q in above if q < r}.len() < BATCH}
+// The oldest records of `s` above `after`, up to `last` (readLogAfter: a page of the log ends
+// after any record).
+fn batch(s: Set<Int>, after: Int, last: Int) -> Batch {
+    Batch { records: {r for r in s if after < r && r <= last}, last }
+}
+
+fn none_after(s: Set<Int>, after: Int) -> Bool {
+    all r in s {
+        r <= after
+    }
+}
+
+// Whether a backlog is past the cap (EXPORT_BACKLOG_MAX_RECORDS; one record here).
+fn past_cap(s: Set<Int>) -> Bool {
+    s.len() >= 2
+}
+
+fn bounds() -> Bool {
+    1 <= RESTORED && RESTORED <= MAX_LSN
 }
 
 impl State {
@@ -242,11 +261,11 @@ impl State {
     }
 
     // markShipped.
-    fn mark_shipped(self, b: Set<Int>) -> State {
+    fn mark_shipped(self, b: Batch) -> State {
         Self {
             ..self,
-            shipped: max(self.shipped, b.max()),
-            r2: self.r2 | b,
+            shipped: max(self.shipped, b.last),
+            r2: self.r2 | b.records,
         }.truncate()
     }
 
@@ -306,18 +325,17 @@ impl State {
     }
 
     // flushLog: one segment under the shipping lock...
-    action flush_start(self) -> State {
+    action flush_start(self, last: Lsn) -> State {
         // (flushLog ships nothing from a copy: what its log holds is the settling's.)
         require self.flush == None && !self.copy;
         require match self.pc {
             Putting(_) => false,
             _ => true,
         };
-        let b = first_after(self.log, self.shipped);
-        require b != {};
+        require last in self.log && last > self.shipped;
         Self {
             ..self,
-            flush: Some(b),
+            flush: Some(batch(self.log, self.shipped, last)),
         }
     }
 
@@ -379,7 +397,8 @@ impl State {
         let cursor = if VARIANT == PromotionKeepsCursor {
             self.exported
         } else if keep && self.settled != {} {
-            max(self.exported, self.settled.min() - 1)
+            // The settling's records follow those of the restore.
+            max(self.exported, RESTORED)
         } else {
             max(self.exported, self.lsn)
         };
@@ -424,17 +443,21 @@ impl State {
         if VARIANT == OnAfterShipping { next.sync() } else { next }
     }
 
-    // shipLog: reads a segment, once the shipping lock is free.
-    action ship_read(self) -> State {
+    // shipLog: reads a segment, once the shipping lock is free (or finds nothing to ship).
+    action ship_read(self, last: Option<Lsn>) -> State {
         require self.pc == Ship && self.flush == None;
-        let b = first_after(self.log, self.shipped);
-        if b == {} {
-            self.to_export()
-        } else {
-            Self {
-                ..self,
-                pc: Putting(b),
-            }
+        match last {
+            None => {
+                require none_after(self.log, self.shipped);
+                self.to_export()
+            },
+            Some(l) => {
+                require l in self.log && l > self.shipped;
+                Self {
+                    ..self,
+                    pc: Putting(batch(self.log, self.shipped, l)),
+                }
+            },
         }
     }
 
@@ -455,7 +478,7 @@ impl State {
                 require self.faults < FAULTS;
                 Self {
                     ..self,
-                    r2: self.r2 | b,
+                    r2: self.r2 | b.records,
                     faults: self.faults + 1,
                     failing: false,
                     pc: Idle,
@@ -465,10 +488,11 @@ impl State {
     }
 
     // exportChanges, up to the send: the backlog cap (first batch only), then exportBatch reads
-    // the next batch, all in one synchronous stretch.
-    action export_step(self) -> State {
+    // the next batch, all in one synchronous stretch. `last` ends the batch; None when there is none.
+    action export_step(self, last: Option<Lsn>) -> State {
         require let Export(n) = self.pc;
         if !self.binding || !self.active {
+            require last == None;
             Self {
                 ..self,
                 pc: Finish,
@@ -479,10 +503,10 @@ impl State {
             let commits = {r for r in behind if !(r in self.imported)};
             let backlog = if VARIANT == ImportsInBacklog { behind } else { commits };
             let applies = self.failing || VARIANT == CapWhenHealthy;
-            let capped = if n == 0 && applies && backlog.len() > CAP {
+            let capped = if n == 0 && applies && past_cap(backlog) {
                 Self {
                     ..self,
-                    capped_for_imports: self.capped_for_imports || commits.len() <= CAP,
+                    capped_for_imports: self.capped_for_imports || !past_cap(commits),
                     capped_healthy: self.capped_healthy || !self.failing,
                     skipped:
                         self.skipped | {r for r: Lsn if self.exported < r && r <= self.shipped},
@@ -491,48 +515,64 @@ impl State {
             } else {
                 self
             };
-            let b = first_after(capped.log, capped.exported);
-            if n >= BATCHES || b == {} {
+            let b = batch(
+                capped.log,
+                capped.exported,
+                match last {
+                    Some(l) => l,
+                    None => 0,
+                }
+            );
+            // Whether the first record above the cursor is missing.
+            let gap = !((capped.exported + 1) in b.records);
+            if last == None {
+                require n >= BATCHES || none_after(capped.log, capped.exported);
                 Self {
                     ..capped,
                     pc: Finish,
                 }
-            } else if VARIANT != ImportsExported
-            && {r for r in b if !(r in capped.imported)} == {} {
-                // A batch of imports only: nothing to send, the cursor passes it.
-                Self {
-                    ..capped,
-                    gap_found: capped.gap_found || b.min() > capped.exported + 1,
-                    exported: max(capped.exported, b.max()),
-                    pc: Export(n + 1),
-                }.truncate()
             } else {
-                let found = Self {
-                    ..capped,
-                    gap_found: capped.gap_found || b.min() > capped.exported + 1,
-                    pc: Sending(b, n),
-                };
-                if VARIANT == AdvanceBeforeSend {
+                require n < BATCHES && b.last in capped.log && b.last > capped.exported;
+                if VARIANT != ImportsExported
+                && (
+                    all r in b.records {
+                        r in capped.imported
+                    }
+                ) {
+                    // A batch of imports only: nothing to send, the cursor passes it.
                     Self {
-                        ..found,
-                        exported: max(found.exported, b.max()),
+                        ..capped,
+                        gap_found: capped.gap_found || gap,
+                        exported: max(capped.exported, b.last),
+                        pc: Export(n + 1),
                     }.truncate()
                 } else {
-                    found
+                    let found = Self {
+                        ..capped,
+                        gap_found: capped.gap_found || gap,
+                        pc: Sending(b, n),
+                    };
+                    if VARIANT == AdvanceBeforeSend {
+                        Self {
+                            ..found,
+                            exported: max(found.exported, b.last),
+                        }.truncate()
+                    } else {
+                        found
+                    }
                 }
             }
         }
-    }
+    } // The send: the cursor advances and the log is trimmed; or it failed (the run ends, the
 
-    // The send: the cursor advances and the log is trimmed; or it failed (the run ends, the
     // cursor where it was); or the object was evicted after the stream took the records.
     action send_done(self) -> State {
         require let Sending(b, n) = self.pc;
         // exportBatch sends the batch less its imports.
         let sends = if VARIANT == ImportsExported {
-            b
+            b.records
         } else {
-            {r for r in b if !(r in self.imported)}
+            {r for r in b.records if !(r in self.imported)}
         };
         let got = Self {
             ..self,
@@ -542,7 +582,7 @@ impl State {
             // (With AdvanceBeforeSend the cursor is there already.)
             Self {
                 ..got,
-                exported: max(got.exported, b.max()),
+                exported: max(got.exported, b.last),
                 failing: false,
                 pc: Export(n + 1),
             }.truncate(),
@@ -579,9 +619,10 @@ impl State {
     action alarm(self) -> State {
         any {
             self.alarm_start(),
-            self.ship_read(),
+            self.ship_read(None),
+            self.export_step(None),
+            any l: Lsn { self.ship_read(Some(l)), self.export_step(Some(l)) },
             self.ship_done(),
-            self.export_step(),
             self.send_done(),
             self.alarm_end(),
         }
@@ -592,7 +633,9 @@ impl State {
             self.write(),
             self.import(),
             self.deploy(),
-            self.flush_start(),
+            any l: Lsn {
+                self.flush_start(l)
+            },
             self.flush_done(),
             self.restore(),
             self.settle(),
@@ -605,6 +648,96 @@ impl State {
     }
 
     // ---- What must hold -------------------------------------------------------------------------
+
+    // A batch read from the log above `after`, and nothing left out.
+    fn whole_batch(self, b: Batch, after: Int) -> Bool {
+        after < b.last
+        && b.last <= self.lsn
+        && (
+            all r in b.records {
+                1 <= r && r <= b.last
+            }
+        )
+        && all r: Lsn {
+            (r in b.records) == (after < r && r <= b.last)
+        }
+    }
+
+    // What makes the invariants below inductive (for `proved`): the log holds everything above
+    // the lower cursor, R2 everything up to the upper one, a batch under way every record from its
+    // cursor on, and a restored copy's records are its history or its settling's.
+    fn log_covers_the_cursors(self) -> Bool {
+        !self.capped_for_imports
+        && !self.capped_healthy
+        && !self.gap_found
+        && 0 <= self.lsn
+        && self.lsn <= MAX_LSN
+        && 0 <= self.shipped
+        && self.shipped <= self.lsn
+        && 0 <= self.exported
+        && self.exported <= self.lsn
+        && self.cursor_honest()
+        && (
+            all r in self.log | self.sent | self.imported | self.settled {
+                1 <= r && r <= self.lsn
+            }
+        )
+        && (
+            all r: Lsn {
+                r <= self.shipped ==> r in self.r2
+            }
+        )
+        && (
+            all r: Lsn {
+                (!self.copy && self.shipped < r && r <= self.lsn) ==> r in self.log
+            }
+        )
+        && (
+            all r: Lsn {
+                (!self.copy && self.active && self.exported < r && r <= self.lsn) ==> r in self.log
+            }
+        )
+        && (
+            all r: Lsn {
+                (r in self.imported)
+                ==> !(r in self.sent) && !(r in self.settled) && r in self.ever_imported
+            }
+        )
+        && (
+            all r: Lsn {
+                (r in self.settled && r <= self.exported) ==> (r in self.sent || r in self.skipped)
+            }
+        )
+        && (self.settled != {} ==> self.copy || self.active)
+        && (
+            self.copy
+            ==> self.pc == Idle
+            && self.flush == None
+            && self.shipped == 0
+            && self.exported == 0
+            && self.imported == {}
+            && RESTORED <= self.lsn
+        )
+        && (
+            all r: Lsn {
+                (self.copy && r <= self.lsn)
+                ==> ((r in self.log) == (r in self.settled))
+                && ((r in self.settled) == (r > RESTORED))
+                && (r <= RESTORED ==> r in self.excused && r in self.r2)
+            }
+        )
+        && (
+            match self.flush {
+                None => true,
+                Some(b) => self.whole_batch(b, self.shipped),
+            }
+        )
+        && match self.pc {
+            Putting(b) => self.flush == None && self.whole_batch(b, self.shipped),
+            Sending(b, _) => self.active && self.whole_batch(b, self.exported),
+            _ => true,
+        }
+    }
 
     fn in_r2_first(self) -> Bool {
         all r: Lsn {
@@ -634,7 +767,9 @@ impl State {
     }
 
     fn imports_not_sent(self) -> Bool {
-        {r for r in self.imported if r in self.sent} == {}
+        all r in self.imported {
+            !(r in self.sent)
+        }
     }
 
     fn cap_for_commits(self) -> Bool {
@@ -692,14 +827,26 @@ impl State {
     }
 }
 
-// Three LSNs, batches and segments of one, two batches a run, a cap of one record, one fault, two
+fn stream_takes_all() -> Temporal {
+    always(fn(s: State) { !s.failing })
+}
+
+fn nothing_skipped() -> Temporal {
+    always(fn(s: State) { s.skipped == {} })
+}
+
+// Nothing is skipped until a send has failed in an earlier step, whatever happens after: the same
+// as `cap_only_when_failing`, said without its ghost.
+fn skips_after_failure() -> Temporal {
+    guarantees(stream_takes_all(), nothing_skipped())
+}
+
+// Three LSNs, two batches a run, a cap of one record, one fault, two
 // deploys, the binding there or not at first; the shard written to (and one slot-move import), or
 // restored from a backup (one LSN), settled by a cluster restore (one record) and then promoted.
 model fixed {
     const MAX_LSN = 3;
-    const BATCH = 1;
     const BATCHES = 2;
-    const CAP = 1;
     const FAULTS = 1;
     const DEPLOYS = 2;
     const RESTORED = 1;
@@ -722,6 +869,7 @@ model fixed {
     properties = [
         State::alarm_ends,
         State::catches_up,
+        skips_after_failure,
     ];
     fairness = [
         weakly_fair(fn(s: State) { s.alarm() }),
@@ -730,24 +878,12 @@ model fixed {
     deadlock = false;
 }
 
-// Batches and segments of two: a batch read while a write lands behind it.
-model fixed_batch_two {
-    ..fixed;
-    const BATCH = 2;
-}
-
 // Two slot-move imports among the writes (an import takes an LSN, so it and a restore exclude each
 // other in a run; `fixed` has both): passed over, never sent, never capped for.
 model fixed_imports {
     ..fixed;
     const IMPORTS = 2;
     const RESTORED = 0;
-}
-
-// The same with batches of two: a batch that holds a commit and an import sends the commit alone.
-model fixed_imports_batch_two {
-    ..fixed_imports;
-    const BATCH = 2;
 }
 
 // Trimmed to shipped_lsn while the export is on: a record shipped while its send failed is gone.
@@ -815,6 +951,15 @@ model cap_when_healthy {
     expect = invariant(State::cap_only_when_failing);
 }
 
+// The same bug as the promise it breaks.
+model skips_while_healthy {
+    ..fixed;
+    const VARIANT = CapWhenHealthy;
+    invariants = [];
+    properties = [skips_after_failure];
+    expect = property(skips_after_failure);
+}
+
 // The promotion drops the copy's log: the settled hold's record never reaches the stream.
 model settle_dropped {
     ..fixed;
@@ -822,4 +967,27 @@ model settle_dropped {
     invariants = [State::settled_exported];
     properties = [];
     expect = invariant(State::settled_exported);
+}
+
+// `fixed` for any number of records, batches, faults, deploys, settled records and imports, all
+// left unbound: spock proves the invariants by induction, with `log_covers_the_cursors` to
+// carry it. (A proof covers no liveness: `alarm_ends` and `catches_up` stay with `fixed`.)
+model proved {
+    const VARIANT = Fixed;
+    assumptions = [bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::in_r2_first,
+        State::stream_complete,
+        State::cursor_honest,
+        State::no_gap_found,
+        State::imports_not_sent,
+        State::cap_for_commits,
+        State::cap_only_when_failing,
+        State::settled_exported,
+    ];
+    step_properties = [State::cursor_forward];
+    inductive = [State::log_covers_the_cursors];
+    deadlock = false;
 }

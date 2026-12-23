@@ -73,18 +73,23 @@ fn later(a: Int, b: Int) -> Int {
 
 // What a reader sees at `now` in `versions`: the newest one, unless it
 // has expired.
-fn visible(versions: Map<Nth, Option<Version>>, top: Int, now: Int) -> Option<Value> {
-    if top <= 0 {
+fn visible(versions: Map<Nth, Option<Version>>, now: Int) -> Option<Value> {
+    let left = {n for n: Nth if versions[n] != None};
+    if left == {} {
         None
     } else {
-        match versions[top] {
-            None => visible(versions, top - 1, now),
+        match versions[left.max()] {
+            None => None,
             Some(v) => match v.expires {
                 None => Some(v.value),
                 Some(e) => if e > now { Some(v.value) } else { None },
             },
         }
     }
+}
+
+fn bounds() -> Bool {
+    MAX_T >= 0 && RETENTION >= 0
 }
 
 impl State {
@@ -186,8 +191,57 @@ impl State {
 
     // ---- What must hold -----------------------------------------------------
 
+    // What makes it inductive (for `proved`): what is stored is what was
+    // written; each version but the newest was superseded when the next
+    // was written; and a newest version is collected only expired, with
+    // every version before it gone.
+    fn newest_goes_last(self) -> Bool {
+        0 <= self.writes
+        && self.writes <= WRITES
+        && all n: Nth {
+            (self.stored[n] == None || self.stored[n] == self.history[n])
+            && (
+                n == self.writes && self.stored[n] == None
+                ==> all m: Nth {
+                    self.stored[m] == None
+                }
+            )
+            && match self.history[n] {
+                None => n > self.writes,
+                Some(v) => n <= self.writes
+                && 0 <= v.written
+                && v.written <= self.now
+                && (
+                    match v.expires {
+                        None => true,
+                        Some(e) => 0 <= e && e <= MAX_T,
+                    }
+                )
+                && (
+                    n == self.writes
+                    ==> v.superseded == None
+                    && (
+                        self.stored[n] != None
+                        || match v.expires {
+                            None => false,
+                            Some(e) => e <= self.now,
+                        }
+                    )
+                )
+                && (
+                    n < self.writes
+                    ==> match self.history[n + 1] {
+                        None => false,
+                        Some(after) => v.superseded == Some(after.written)
+                        && v.written <= after.written,
+                    }
+                ),
+            }
+        }
+    }
+
     fn reads_unchanged(self) -> Bool {
-        visible(self.stored, self.writes, self.now) == visible(self.history, self.writes, self.now)
+        visible(self.stored, self.now) == visible(self.history, self.now)
     }
 }
 
@@ -236,4 +290,18 @@ model before_fix {
     ..fixed;
     const GC_FROM_LATER = false;
     expect = invariant(State::reads_unchanged);
+}
+
+// Three writes, for any retention and any length of run, with and without
+// the clamp: RETENTION, MAX_T and CLAMP are left unbound, so spock proves
+// the invariant by induction, with `newest_goes_last` to carry it.
+model proved {
+    const WRITES = 3;
+    const GC_FROM_LATER = true;
+    assumptions = [bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [State::reads_unchanged];
+    inductive = [State::newest_goes_last];
+    deadlock = false;
 }

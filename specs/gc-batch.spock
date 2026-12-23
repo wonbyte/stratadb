@@ -84,6 +84,10 @@ fn reads(versions: Map<Nth, Option<Version>>) -> Bool {
     }
 }
 
+fn bounds() -> Bool {
+    MAX_T >= 0 && BATCH >= 1
+}
+
 impl State {
     action init() -> State {
         State {
@@ -232,6 +236,44 @@ impl State {
     }
 
     // ---- What must hold -----------------------------------------------------
+
+    // What makes it inductive (for `proved`): what is stored is what was
+    // written; each version but the newest was superseded when the next
+    // was written; and a newest version is collected only when it is a
+    // tombstone, with every version before it gone.
+    fn newest_goes_last(self) -> Bool {
+        all k: Key {
+            0 <= self.writes[k]
+            && self.writes[k] <= WRITES
+            && all n: Nth {
+                (self.stored[k][n] == None || self.stored[k][n] == self.history[k][n])
+                && (
+                    n == self.writes[k] && self.stored[k][n] == None
+                    ==> all m: Nth {
+                        self.stored[k][m] == None
+                    }
+                )
+                && match self.history[k][n] {
+                    None => n > self.writes[k],
+                    Some(v) => n <= self.writes[k]
+                    && 0 <= v.written
+                    && v.written <= self.now
+                    && (
+                        n == self.writes[k]
+                        ==> v.superseded == None && (v.tomb || self.stored[k][n] != None)
+                    )
+                    && (
+                        n < self.writes[k]
+                        ==> match self.history[k][n + 1] {
+                            None => false,
+                            Some(after) => v.superseded == Some(after.written)
+                            && v.written <= after.written,
+                        }
+                    ),
+                }
+            }
+        }
+    }
 
     fn reads_unchanged(self) -> Bool {
         all k: Key {

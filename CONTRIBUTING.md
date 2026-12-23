@@ -28,7 +28,7 @@ for the Worker, the tests and the client, `prettier --check`, the
 documentation build (`scripts/build-docs.mjs`, which writes `site/` and
 fails on a broken link; open `site/index.html` to read it as
 published), the semguard rules (`npm run semguard`), the spock specs'
-formatting and models (`npm run spock`) and, last, the test suite inside workerd
+formatting, models and quicker proofs (`npm run spock`) and, last, the test suite inside workerd
 (`vitest run`). It must pass before every commit; CI (GitHub Actions,
 `.github/workflows/ci.yml`) runs the same command on every pull request
 and every push to main, on the Node.js of `.nvmrc` and on Node.js 22.23.

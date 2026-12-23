@@ -412,6 +412,32 @@ impl State {
 
     // ---- What must hold -----------------------------------------------------
 
+    // What makes the six below inductive (for `proved`): the change set is
+    // approved exactly from the route's decision to an outcome, the writes
+    // are applied exactly when it says so, a commit under way holds its
+    // ticket, and a drained answer found none, nor is one given after it.
+    fn tickets_and_status(self) -> Bool {
+        !self.over_other
+        && !self.approved_late
+        && !self.suspended_at_check
+        && !self.after_drained
+        && !self.alarm_admitted_suspended
+        && !self.recovered_while_suspended
+        && self.applied == (if self.status == Applied { 1 } else { 0 })
+        && (self.route == Decided || self.route == Admitted ==> self.status == Approved)
+        && (
+            self.status == Approved
+            ==> self.route == Decided || self.route == Admitted || self.route == Done
+        )
+        && (self.route == Admitted ==> self.route_ticket)
+        && (
+            self.alarm_running
+            ==> self.alarm_ticket && self.route == Done && self.status == Approved
+        )
+        && (self.answered ==> self.suspended)
+        && (self.answered && self.drained ==> !self.route_ticket && !self.alarm_ticket)
+    }
+
     fn never_over_a_later_write(self) -> Bool {
         !self.over_other
     }
@@ -535,4 +561,10 @@ model ticket_only {
     const SHARD_CHECK = false;
     invariants = [State::recovery_waits_for_resume];
     expect = invariant(State::recovery_waits_for_resume);
+}
+
+// `fixed`, proved by induction with `tickets_and_status`.
+model proved {
+    ..fixed;
+    inductive = [State::tickets_and_status];
 }

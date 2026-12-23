@@ -10,6 +10,23 @@ changes.
 
 ### Unreleased
 
+- Checks: every spec in `specs/` but one now has invariants proved by
+  induction, not only searched at a small size (`proved`): among them
+  transfers for any number of attempts and messages, and the change
+  push, the export and the change feed for any number of commits. The
+  quicker proofs run in `npm run check`; four slow ones are in
+  `specs/proofs/` (`npm run proofs`, and a workflow that runs when a spec
+  changes). Slot moves, liveness and the models of a rewound shard stay
+  searched (docs/architecture.md, "How it is verified"). No change to the Worker or the client.
+- Checks: spock 0.20.0 (was 0.19.0), pinned by SHA-256 in
+  `scripts/tool.sh`; every model searched gives the same verdict, and
+  the read cache's proof, which the new solver could not finish, is
+  restated (`specs/read-cache.spock`). Two promises that hold step by
+  step, with its new `guarantees`, each with the bug that breaks it: a
+  saga is stuck only after a call failed, went unanswered or aged
+  (`stuck_after_trouble` in `specs/saga.spock`), and the export skips
+  records only after a send failed (`skips_after_failure` in
+  `specs/export-log.spock`).
 - Checks: the queue and the idempotency-key rules are now checked
   against their models as the lease rules are
   (`test/kv/queue-trace.test.ts`, `idempotency-trace.test.ts`; runs

@@ -25,13 +25,13 @@ case "$tool" in
       *) sha= ;;
     esac ;;
   spock)
-    version=0.19.0
-    url=https://github.com/leostera/spock/releases/download/v0.19.0
+    version=0.20.0
+    url=https://github.com/leostera/spock/releases/download/v0.20.0
     case "$platform" in
-      Linux/x86_64) sha=6b60e8f640aa75bba753be039cb3125dfc5220c787ca3218499e447e18702a51 ;;
-      Linux/aarch64 | Linux/arm64) sha=655259957686ac36a9182ece0cafa187e9f0cf1a9f1542ecb36624143a444a43 ;;
-      Darwin/arm64) sha=643a25cf0d435353e00d787ef18dce558a84c3ca2f4200b04e62e089087a49cc ;;
-      Darwin/x86_64) sha=8ec866eb760914e26547426b3a45cfa4f700c9cae66425c17a036af662b6ea07 ;;
+      Linux/x86_64) sha=1a340d6e62b2861c67018a0dba00c7e1afe1aaca6a65d5e81927e3b14e1d0151 ;;
+      Linux/aarch64 | Linux/arm64) sha=910fc671e42103ea1623d83df58a1ee0df08b1677aef2236a6e3f6d60daf9fc0 ;;
+      Darwin/arm64) sha=3de22befdc92687bcd90a7bc61b884babae7e89f07fba2b0e5b7a50f7125d84b ;;
+      Darwin/x86_64) sha=3a9839ef5301e7b1cee0e3086492eef687cde2a7380cf34c754323db06cae3bd ;;
       *) sha= ;;
     esac ;;
   *)

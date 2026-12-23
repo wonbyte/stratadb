@@ -87,6 +87,10 @@ struct State {
     swept: Set<Request>,
 }
 
+fn bounds() -> Bool {
+    MAX_ATTEMPTS >= 0
+}
+
 impl State {
     action init() -> State {
         State {
@@ -255,6 +259,35 @@ impl State {
 
     // ---- What must hold -----------------------------------------------------
 
+    // What makes the four below inductive (for `proved`): only the record's
+    // object is ever referenced, by a request that called; an object in
+    // the trash or found by the sweep is of a request that is over, and
+    // is in one of versions, trash and swept at most.
+    fn objects_accounted(self) -> Bool {
+        self.referenced_kept()
+        && self.trash_kept()
+        && self.trash_unreferenced()
+        && self.orphans_allowed()
+        && (
+            match self.current {
+                None => true,
+                Some(c) => c in self.versions,
+            }
+        )
+        && all r: Request {
+            (r in self.versions ==> self.record == Some(r))
+            && (self.record == Some(r) ==> self.attempts[r] >= 1)
+            && (self.pc[r] == Start || self.pc[r] == Uploaded ==> self.attempts[r] == 0)
+            && (self.pc[r] == Uploaded || self.pc[r] == Calling ==> r in self.objects)
+            && (self.pc[r] == Calling ==> self.attempts[r] >= 1)
+            && (r in self.trash ==> self.over(r))
+            && (
+                r in self.swept
+                ==> self.over(r) && r in self.objects && !(r in self.versions) && !(r in self.trash)
+            )
+        }
+    }
+
     fn referenced_kept(self) -> Bool {
         self.versions <= self.objects
     }
@@ -334,4 +367,26 @@ model sweep_without_age_guard {
     const AGE_GUARD = false;
     invariants = [State::referenced_kept];
     expect = invariant(State::referenced_kept);
+}
+
+// Three requests under the key, each with any number of attempts:
+// MAX_ATTEMPTS is left unbound, so spock proves the invariants by
+// induction, with `objects_accounted` to carry it. (With Request unbound
+// too, spock 0.20's solver answers "unknown".)
+model proved {
+    type Request = {r1, r2, r3};
+    const DISCARD_BY_REFERENCE = true;
+    const PROMPT_RETRIES = true;
+    const AGE_GUARD = true;
+    assumptions = [bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::referenced_kept,
+        State::trash_kept,
+        State::trash_unreferenced,
+        State::orphans_allowed,
+    ];
+    inductive = [State::objects_accounted];
+    deadlock = false;
 }

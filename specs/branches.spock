@@ -133,6 +133,10 @@ struct State {
     discarded: Bool,
 }
 
+fn bounds() -> Bool {
+    MAX_VER >= 0 && MAX_WRITES >= 0
+}
+
 impl State {
     action init() -> State {
         State {
@@ -374,6 +378,36 @@ impl State {
 
     // ---- What must hold -----------------------------------------------------
 
+    // What makes the six below inductive (for `proved`): what a proposal
+    // froze, and then staged, is every write the branch acknowledged, over
+    // the base version the agent saw; and a branch discarded while it was
+    // being proposed has its key held.
+    fn proposal_is_the_branch(self) -> Bool {
+        !self.stale_merge
+        && !self.unseen
+        && (self.base_by == Branched ==> self.outcome == Applied)
+        && (
+            self.life == Open || self.life == Proposing
+            ==> self.branched_over == self.seen && !self.discarded
+        )
+        && (self.life == Open ==> self.frozen == None)
+        && (self.life == Open || self.life == Proposing ==> self.outcome == NoChangeset)
+        && (self.life == Proposing ==> self.frozen != None)
+        && (self.reserved ==> self.discarded)
+        && (self.discarded ==> self.reserved && self.outcome == NoChangeset)
+        && match self.frozen {
+            None => true,
+            Some((held, over)) => held == self.writes && self.seen == Some(over),
+        }
+        && match self.staged {
+            None => self.outcome == NoChangeset,
+            Some((over, held)) => self.outcome != NoChangeset
+            && self.answered
+            && held == self.writes
+            && self.seen == Some(over),
+        }
+    }
+
     fn isolated(self) -> Bool {
         self.base_by != Branched || self.outcome == Applied
     }
@@ -483,4 +517,30 @@ model absent_by_value {
     ..fixed;
     const ABSENT_BY_VALUE = true;
     expect = invariant(State::no_stale_merge);
+}
+
+// The same for any number of base and branch writes: MAX_VER and
+// MAX_WRITES are left unbound, so spock proves the invariants by
+// induction, with `proposal_is_the_branch` to carry it.
+model proved {
+    const WRITE_THROUGH = false;
+    const CONDITIONED = true;
+    const FROZEN = true;
+    const RESET_ON_REWRITE = false;
+    const ANSWER_ORPHAN = true;
+    const RESERVED = true;
+    const ABSENT_BY_VALUE = false;
+    assumptions = [bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::isolated,
+        State::no_stale_merge,
+        State::nothing_lost,
+        State::nothing_unseen,
+        State::nothing_orphaned,
+        State::honest_discard,
+    ];
+    inductive = [State::proposal_is_the_branch];
+    deadlock = false;
 }

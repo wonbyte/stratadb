@@ -1,0 +1,23 @@
+// Two keys, two writes each, for any batch size and any length of run:
+// BATCH and MAX_T are left unbound, so spock proves the invariant by
+// induction, with `newest_goes_last` to carry it.
+
+const BATCH: Int;
+const MAX_T: Int;
+
+use gc_batch {
+    const BATCH = BATCH;
+    const MAX_T = MAX_T;
+    const KEYS = 2;
+    const WRITES = 2;
+    const ORDER = SupersededFirst;
+}
+
+model proved {
+    assumptions = [gc_batch::bounds];
+    init = gc_batch::State::init;
+    next = gc_batch::State::next;
+    invariants = [gc_batch::State::reads_unchanged];
+    inductive = [gc_batch::State::newest_goes_last];
+    deadlock = false;
+}

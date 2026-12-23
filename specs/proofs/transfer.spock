@@ -1,0 +1,60 @@
+// `fixed` and `other_accounts` for any number of attempts and of messages in
+// flight: MAX_ATTEMPT is left unbound and there is no constraint, so spock
+// proves the invariants by induction. `no_leg_alone` stands for
+// `conserved`, whose sum the prover does not take. (The models of a rewound
+// shard are only searched.)
+
+type Account =
+    | A
+    | B
+    | C
+
+const MAX_ATTEMPT: Int;
+
+use transfer {
+    type Account = Account;
+    const MAX_ATTEMPT = MAX_ATTEMPT;
+    const ATTEMPTS = true;
+    const PARAMS = {(A, B), (C, B)};
+    const FUNDS = {A -> 1, B -> 0, C -> 1};
+    const TOTAL = 2;
+    const NET = 0;
+    const REWIND = false;
+    const FORGOTTEN_LEDGER = true;
+    const EARLIER_ATTEMPT = true;
+    const ADOPTED_RETURNED = true;
+    const KNOWN_SINCE = true;
+    const OLDER_COMMIT = true;
+    const LOST_ABORTS = true;
+    const APPLIED_COMMITS = true;
+    const TOMBSTONES = true;
+    const OWN_ABORTS = true;
+    const RESTORED_INQUIRY = true;
+    const REWINDABLE = {A, B};
+}
+
+model proved {
+    assumptions = [transfer::bounds];
+    init = transfer::State::init;
+    next = transfer::State::next;
+    invariants = [
+        transfer::State::no_leg_alone,
+        transfer::State::never_overdrawn,
+        transfer::State::commits_once,
+        transfer::State::promised_holds_only,
+    ];
+    inductive = [
+        transfer::State::no_leg_alone,
+        transfer::State::commits_once,
+        transfer::State::promised_holds_only,
+        transfer::State::nothing_lost,
+        transfer::State::entries_paired,
+        transfer::State::holds_known,
+        transfer::State::adopted_from_earlier,
+        transfer::State::answers_known,
+        transfer::State::messages_known,
+        transfer::State::record_and_legs_agree,
+        transfer::State::numbers_grow,
+    ];
+    deadlock = false;
+}

@@ -89,6 +89,21 @@ impl State {
 
     // ---- What must hold -----------------------------------------------------
 
+    // How many runs away from rest the alarm is, at most.
+    fn runs_left(self) -> Int {
+        (if self.armed { 1 } else { 0 }) + (if self.tombstones { 1 } else { 0 })
+    }
+
+    // Work left has the alarm set: at zero `runs_left` the shard is at rest.
+    fn work_is_armed(self) -> Bool {
+        self.unshipped || self.tombstones ==> self.armed
+    }
+
+    // Every step but a client's write is a run, and brings rest closer.
+    fn runs_down(self, next: State) -> Bool {
+        next.writes == self.writes ==> next.runs_left() < self.runs_left()
+    }
+
     fn writing_done(self) -> Bool {
         self.writes == WRITES
     }
@@ -119,4 +134,17 @@ model sweeps_always {
     ..fixed;
     const SWEEP = Always;
     expect = property(State::comes_to_rest);
+}
+
+// For any number of writes (WRITES left unbound), proved by induction: work
+// left has the alarm set, and each run brings the shard closer to rest,
+// two runs at most. So once the writes stop it comes to rest: `fixed`
+// searches that itself, which a proof does not cover.
+model proved {
+    const SWEEP = WhenDue;
+    init = State::init;
+    next = State::next;
+    invariants = [State::work_is_armed];
+    step_properties = [State::runs_down];
+    deadlock = false;
 }

@@ -77,13 +77,14 @@ fn acct(r: Int) -> Int {
     if r < HOLDS0 { 0 } else if r < HOLDS0 + HOLDS1 { 1 } else { 2 }
 }
 
-// The rows after a cursor as the new code reads it.
-fn after_new(c: Cursor, r: Int) -> Bool {
-    acct(r) > c.acct
-    || match c.pk {
-        Some(p) => acct(r) == c.acct && r > p,
-        None => false,
-    }
+// The first row of an account.
+fn start(a: Int) -> Int {
+    if a <= 0 { 0 } else if a == 1 { HOLDS0 } else { HOLDS0 + HOLDS1 }
+}
+
+// Every account paged has a hold, and none more than a page.
+fn accounts_fit() -> Bool {
+    1 <= HOLDS0 && HOLDS0 <= PAGE && 1 <= HOLDS1 && HOLDS1 <= PAGE && 1 <= HOLDS2 && HOLDS2 <= PAGE
 }
 
 impl State {
@@ -165,10 +166,14 @@ impl State {
         }
     }
 
-    // The first row after the cursor, as the new code reads it. (There is
-    // one: the copy is done once a page sends the last row.)
+    // The first row after the cursor, as the new code reads it: past the
+    // last row sent, or at the next account. (There is one: the copy is
+    // done once a page sends the last row.)
     fn first_after(self) -> Int {
-        {r for r in 0..rows() if after_new(self.cursor, r)}.min()
+        match self.cursor.pk {
+            Some(p) => p + 1,
+            None => start(self.cursor.acct + 1),
+        }
     }
 
     action next(self) -> State {
@@ -176,6 +181,23 @@ impl State {
     }
 
     // ---- What must hold -----------------------------------------------------
+
+    // What makes it inductive (for `proved`): the cursor never points
+    // inside an account, every row up to it was sent, and until the copy
+    // is done there is one after it.
+    fn whole_accounts_sent(self) -> Bool {
+        if self.done {
+            self.all_copied()
+        } else {
+            self.cursor.pk == None
+            && self.cursor.acct >= -1
+            && self.cursor.acct <= 1
+            && self.sent <= {r for r in 0..rows()}
+            && all r in 0..rows() {
+                (r in self.sent) == (acct(r) <= self.cursor.acct)
+            }
+        }
+    }
 
     fn all_copied(self) -> Bool {
         self.done ==> self.sent == {r for r in 0..rows()}
@@ -211,4 +233,17 @@ model oversized_account {
     ..fixed;
     const HOLDS1 = 3;
     expect = invariant(State::all_copied);
+}
+
+// The same for any page size and any three accounts that each fit in a
+// page: the sizes are left unbound but for `accounts_fit`, so spock proves
+// the invariant by induction, with `whole_accounts_sent` to carry it.
+model proved {
+    const BOUNDARY = true;
+    assumptions = [accounts_fit];
+    init = State::init;
+    next = State::next;
+    invariants = [State::all_copied];
+    inductive = [State::whole_accounts_sent];
+    deadlock = false;
 }

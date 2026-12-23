@@ -212,6 +212,7 @@ describe("workflows", () => {
     expect(Object.keys(files).sort()).toEqual([
       "../../.github/workflows/ci.yml",
       "../../.github/workflows/client.yml",
+      "../../.github/workflows/proofs.yml",
       "../../.github/workflows/rollback.yml",
       "../../.github/workflows/sim.yml",
     ]);
@@ -415,7 +416,7 @@ describe("workflows", () => {
   });
 
   it("gives CI and the rollback runs only a read token and no secret", () => {
-    for (const name of ["ci.yml", "rollback.yml"]) {
+    for (const name of ["ci.yml", "proofs.yml", "rollback.yml"]) {
       const text = files[`../../.github/workflows/${name}`] ?? "";
       expect(text, name).toMatch(/^permissions:\n {2}contents: read\n\n/m);
       expect(text, name).not.toMatch(/secrets\./);
@@ -441,6 +442,24 @@ describe("workflows", () => {
     expect(nightly).toMatch(/^ {2}schedule:/m);
     expect(nightly).toMatch(/npm run rollback -- --bases [0-9]+/);
     expect(nightly).toMatch(/fetch-depth: 0/);
+  });
+
+  // `npm run check` leaves out the proofs under specs/proofs/, so one that
+  // no job names would never run.
+  it("proves every file of specs/proofs/ when a spec changes", () => {
+    const text = files["../../.github/workflows/proofs.yml"] ?? "";
+    const named = /^ +proof: \[(.+)\]$/m.exec(text)?.[1]?.split(", ");
+    const proofs = Object.keys(
+      import.meta.glob<string>("../../specs/proofs/*.spock", {
+        query: "?raw",
+        import: "default",
+        eager: true,
+      }),
+    ).map((path) => path.replace(/^.*\/|\.spock$/g, ""));
+    expect(proofs.length).toBeGreaterThan(0);
+    expect(new Set(named)).toEqual(new Set(proofs));
+    expect(text.match(/^ {6}- "specs\/\*\*\.spock"$/gm)).toHaveLength(2);
+    expect(text).toMatch(/scripts\/spock\.sh proofs "\$PROOF"/);
   });
 
   // The client against the oldest server it supports (client/README.md,

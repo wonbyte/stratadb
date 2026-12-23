@@ -58,7 +58,8 @@ server it supports). `.github/workflows/rollback.yml` runs the rollback
 check nightly (and on demand) against each of the last five merges to
 `main`, since a deploy may be rolled back past more than one, and the
 client's compatibility check against every fifth merge since the oldest
-supported server.
+supported server. `.github/workflows/proofs.yml` runs the proofs too slow
+for the check (`npm run proofs`) when a spec changes.
 All run on GitHub-hosted runners with a read-only `GITHUB_TOKEN`, actions
 pinned by commit and no secret; `test/repo/repo-config.test.ts` checks
 that they stay so.
