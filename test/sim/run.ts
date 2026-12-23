@@ -2367,8 +2367,7 @@ export class Sim {
       body: {},
       write: true,
     });
-    const status = answer?.json?.["changeset"] as
-      Record<string, unknown> | undefined;
+    const status = changesetOf(answer);
     if (answer === null || answer.status !== 200 || status === undefined) {
       if (answer !== null && answer.status >= 400 && answer.status < 500) {
         return; // Refused (a suspended proposer, say): still pending.
@@ -2698,8 +2697,7 @@ export class Sim {
           path: `/admin/changesets/${encodeURIComponent(changeset.id)}`,
           write: false,
         });
-        const status = answer.json?.["changeset"] as
-          Record<string, unknown> | undefined;
+        const status = changesetOf(answer);
         if (answer.status === 200 && status !== undefined) {
           await this.changesetSettled(changeset, status, changeset.approving);
         }
@@ -3030,6 +3028,13 @@ function digestOf(text: string): string {
     value = Math.imul(value, 0x01000193);
   }
   return (value >>> 0).toString(16);
+}
+
+/** The change set in the answer of a route under /admin/changesets. */
+function changesetOf(
+  answer: Answer | null,
+): Record<string, unknown> | undefined {
+  return answer?.json?.["changeset"] as Record<string, unknown> | undefined;
 }
 
 /** The runtime's timers, as they were before any world replaced them. */
