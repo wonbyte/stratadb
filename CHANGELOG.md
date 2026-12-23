@@ -10,6 +10,16 @@ changes.
 
 ### Unreleased
 
+- Checks: spock 0.19.0 (was 0.18.0), pinned by SHA-256 in
+  `scripts/tool.sh`; every model passes unchanged. New models of bugs
+  fixed since: a lease or queue call recorded under a prepared
+  transaction's idempotency key (`specs/kv-idempotency.spock`), a
+  refusal the shard throws leaving a saga's step in doubt
+  (`specs/saga.spock`), an alarm moved later by each write or by the
+  end of a run (`specs/alarm-kept.spock`, new), and a change of
+  placements taken for a promotion's commit
+  (`specs/promotion-commit.spock`, new).
+
 Fixes from two independent reviews of 0.2.0. Rolling back to 0.2.0 or
 to the release before client ids is safe (`npm run rollback`): no
 migration, and every new RPC argument and slot page field is optional.

@@ -1,0 +1,188 @@
+// An alarm that is set is never moved later (src/shard/base.ts
+// scheduleAlarm; src/directory/directory.ts alarm).
+//
+// A Durable Object has one alarm, and several pieces of work wait on it.
+// Whoever has work sets it: a shard's every write calls scheduleAlarm,
+// which wants the alarm a delay from now (shipping the log, a check of a
+// hold in doubt: `max(due, now + delay)`), and a Directory call that plans
+// a move wants it now. The alarm's run does the waiting work; its own
+// alarm is no longer pending while it runs, and at its end it sets the
+// next for what remains (a backed-off move, a shard still to sync).
+//
+// Setting the alarm replaces the time it had. So a setter that writes its
+// own time moves it later whenever its time is the later one:
+// - a shard written to (a transfer or a transaction prepared) more often
+//   than the delay set the alarm a delay from each write, and it never
+//   fired: nothing shipped, no hold in doubt checked, no sweep
+//   (`schedule_moves_later`, `schedule_starves`);
+// - the Directory's run, ending, set the alarm for its own remaining
+//   work, over the time a call had set during the run: a move planned
+//   then waited for a backoff that was not its own (`end_overwrites`).
+//
+// The code reads the pending alarm (getAlarm) and keeps it when it is the
+// earlier.
+//
+// What must hold:
+// - never_later: the alarm is never later than the earliest time any
+//   waiting work asked for;
+// - served (liveness, while time passes and runs end): work that asked
+//   for the alarm gets a run.
+//
+// Abstracted away: what the work is and how long it takes (a run does
+// all of it), the alarm's retries after a failed run, the note the shard
+// keeps of its alarm in memory (alarmAt: a cache of this time), and wall
+// clocks (ticks; a write can come at every tick).
+
+// A scheduling write's delay, in ticks.
+const DELAY: Int;
+// scheduleAlarm keeps a pending alarm that is earlier.
+const SCHEDULE_KEEPS: Bool;
+// The run's end keeps what a call set during the run.
+const END_KEEPS: Bool;
+
+struct State {
+    // Ticks until the alarm fires; None when it is not set.
+    alarm: Option<Int>,
+    // The earliest any waiting work asked for, in ticks from now.
+    want: Option<Int>,
+    // An alarm run is under way.
+    running: Bool,
+}
+
+fn earlier(a: Option<Int>, d: Int) -> Int {
+    match a {
+        Some(x) => if x < d { x } else { d },
+        None => d,
+    }
+}
+
+// (`spock lint` reports the None arm as never taken: tick needs an alarm,
+// and work waits only with one set, so neither is None there.)
+fn sooner(a: Option<Int>) -> Option<Int> {
+    match a {
+        Some(x) => Some(if x > 0 { x - 1 } else { 0 }),
+        None => None,
+    }
+}
+
+impl State {
+    action init() -> State {
+        State { alarm: None, want: None, running: false, }
+    }
+
+    // A call with work for the alarm: a shard's write (a delay from now)
+    // or a call that wants a run now.
+    action schedule(self) -> State {
+        let d = one_of({0, DELAY});
+        Self {
+            ..self,
+            alarm: Some(if SCHEDULE_KEEPS { earlier(self.alarm, d) } else { d }),
+            want: Some(earlier(self.want, d)),
+        }
+    }
+
+    action tick(self) -> State {
+        require let Some(a) = self.alarm;
+        require a > 0;
+        Self {
+            ..self,
+            alarm: sooner(self.alarm),
+            want: sooner(self.want),
+        }
+    }
+
+    // The alarm fires: its run takes all the waiting work.
+    action fire(self) -> State {
+        require !self.running;
+        require self.alarm == Some(0);
+        Self { alarm: None, want: None, running: true, }
+    }
+
+    // The run ends, with or without work of its own left for later.
+    action end_run(self) -> State {
+        require self.running;
+        let more = one_of({true, false});
+        if more {
+            Self {
+                alarm: Some(if END_KEEPS { earlier(self.alarm, DELAY) } else { DELAY }),
+                want: Some(earlier(self.want, DELAY)),
+                running: false,
+            }
+        } else {
+            Self {
+                ..self,
+                running: false,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any { self.schedule(), self.tick(), self.fire(), self.end_run(), }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn never_later(self) -> Bool {
+        match self.want {
+            Some(w) => match self.alarm {
+                Some(a) => a <= w,
+                None => false,
+            },
+            None => true,
+        }
+    }
+
+    fn waiting(self) -> Bool {
+        self.want != None
+    }
+
+    fn taken(self) -> Bool {
+        self.want == None
+    }
+
+    fn served() -> Temporal {
+        leads_to(State::waiting, State::taken)
+    }
+}
+
+model fixed {
+    const DELAY = 2;
+    const SCHEDULE_KEEPS = true;
+    const END_KEEPS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_later];
+    properties = [State::served];
+    fairness = [
+        weakly_fair(fn(s: State) { s.tick() }),
+        weakly_fair(fn(s: State) { s.fire() }),
+        weakly_fair(fn(s: State) { s.end_run() }),
+    ];
+    deadlock = false;
+}
+
+// scheduleAlarm before: the alarm a tick from firing is set a whole delay
+// from the next write.
+model schedule_moves_later {
+    ..fixed;
+    const SCHEDULE_KEEPS = false;
+    properties = [];
+    expect = invariant(State::never_later);
+}
+
+// And with a write at least every delay, it never fires.
+model schedule_starves {
+    ..fixed;
+    const SCHEDULE_KEEPS = false;
+    invariants = [];
+    expect = property(State::served);
+}
+
+// The Directory's alarm before: a call sets the alarm for now during a
+// run, and the run's end sets it for its own later time.
+model end_overwrites {
+    ..fixed;
+    const END_KEEPS = false;
+    properties = [];
+    expect = invariant(State::never_later);
+}

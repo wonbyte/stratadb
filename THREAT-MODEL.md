@@ -381,8 +381,9 @@ and the docs site do not ship in the Worker.
     header's name is followed through aliases, and every header there is read by a literal or a constant).
     An idempotency key shared by a single-slot write and a multi-slot transaction answers each for its own
     commit: a slot's record under the key is the record of the commit that wrote there, and a key is never
-    taken from a prepared part (`src/kv/kv.ts` `commitKeys`, `src/kv/txn.ts`); modelled in
-    `specs/kv-idempotency.spock`. Collecting expired and superseded versions never changes what a reader
+    taken from a prepared part, by a write or by a lease or queue call (`src/kv/kv.ts` `commitKeys`,
+    `src/kv/keyed.ts` `findKeyed`, `src/kv/txn.ts`); modelled in
+    `specs/kv-idempotency.spock` (`keyed_takes_key`). Collecting expired and superseded versions never changes what a reader
     sees, so an overwritten value never comes back (`src/kv/kv.ts` `writeVersion`, `collectGarbage`);
     modelled in `specs/ttl-gc.spock`, and the order a batch takes rows in, in `specs/gc-batch.spock`.
   - The change feed (`GET /kv-changes`) shows only committed versions, each once, in commit order, and
@@ -554,7 +555,8 @@ and the docs site do not ship in the Worker.
     test/shard/promotion.test.ts). Enforced: `src/shard/promotion.ts`,
     `Shard.fenceForPromotion`, `unfenceAfterPromotion`, `purgeAfterPromotion`, `endPromotion`, `reopenPromotion`, `promoteCopy`,
     `src/directory/promotions.ts` (`advancePromotion`, `checkCopies`, `abandonPromotion`, `abandonFencing`); modelled in
-    `specs/promotion.spock`; checked by
+    `specs/promotion.spock`, and the commit beside a change of placements in
+    `specs/promotion-commit.spock`; checked by
     semguard `clock-orders-nothing` (no version from `Date.now()`). A copy is promoted only while the state it
     holds is younger than the retention window, counted from when its source replaced it
     (`restoredReplacedAt`, recorded at the restore): a live shard deletes a large value's R2 object
@@ -1852,5 +1854,7 @@ trusted-types 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff
   migrates when it starts, never from inside a transaction a refused request rolls back with the
   migration in it. Enforced: `src/shard/shard.ts` `alarm`, the constructors of `ShardBase`, `Coordinator`
   and `DirectoryStore`, `src/budget/budget.ts` `migrate`; modelled in `specs/shard-alarm.spock`
-  (`sweeps_always`); checked by semguard `alarm-writes-when-due` and `migrations-at-start`, and by
+  (`sweeps_always`). An alarm that is set is never moved later: a shard written to more often than its
+  delay still runs its alarm (`src/shard/base.ts` `scheduleAlarm`, `src/directory/directory.ts` `alarm`;
+  modelled in `specs/alarm-kept.spock`); checked by semguard `alarm-writes-when-due` and `migrations-at-start`, and by
   test/shard/shard.test.ts ("leaves no alarm set").

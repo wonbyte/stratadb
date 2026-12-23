@@ -41,7 +41,8 @@
 // compensating at any time. The phase is stored with the steps, so an
 // eviction mid-compensation resumes it.
 //
-// What must hold: a step is applied at most once, and its compensation
+// What must hold: a first send refused for good fails its step (it is
+// not left in doubt); a step is applied at most once, and its compensation
 // lands at most once; a step marked failed applied nothing; a completed
 // saga applied every step once and undid none; a compensated saga undid
 // every step it applied; and every saga ends, completed, compensated, or
@@ -79,6 +80,9 @@ const DURABLE_PHASE: Bool;
 // Whether a step in doubt past the resend limit is stuck instead of sent
 // again.
 const RESEND_LIMIT: Bool;
+// Whether a refusal the shard throws (a transfer between two accounts of
+// one shard, saga-sends.ts transferOnOneShard) is read as a refusal.
+const THROWN_REFUSAL_READ: Bool;
 
 type Phase =
     | Forward
@@ -110,6 +114,9 @@ struct State {
     tried: Map<Ix, Bool>,
     // Its first send is older than the resend limit.
     aged: Map<Ix, Bool>,
+    // Its first send was refused for good: nothing landed, and the answer
+    // said so.
+    refused: Map<Ix, Bool>,
     tries: Int,
     faults: Int,
     refusals: Int,
@@ -127,6 +134,7 @@ impl State {
             comp_recorded: {i -> false for i: Ix},
             tried: {i -> false for i: Ix},
             aged: {i -> false for i: Ix},
+            refused: {i -> false for i: Ix},
             tries: 0,
             faults: 0,
             refusals: 0,
@@ -225,7 +233,16 @@ impl State {
             // "replayed before anything else is checked".
             {
                 require !self.recorded[i] && self.refusals < REFUSALS;
-                if self.tried[i] && RESEND_LIMIT {
+                if !self.tried[i] && !THROWN_REFUSAL_READ {
+                    // The refusal, thrown, taken for a call that failed:
+                    // the step stays in doubt, to be sent again.
+                    Self {
+                        ..self,
+                        tried: self.tried.update(i, true),
+                        refused: self.refused.update(i, true),
+                        refusals: self.refusals + 1,
+                    }
+                } else if self.tried[i] && RESEND_LIMIT {
                     Self {
                         ..self,
                         phase: Stuck,
@@ -236,6 +253,7 @@ impl State {
                         ..self,
                         step: self.step.update(i, Failed),
                         phase: Compensating,
+                        refused: self.refused.update(i, true),
                         refusals: self.refusals + 1,
                     }
                 }
@@ -471,6 +489,14 @@ impl State {
 
     // Stuck, it shows the step in doubt, or whose compensation did not
     // land.
+    // A first send refused for good fails its step: it is not left in
+    // doubt, to be sent again until the saga is stuck.
+    fn refusal_fails_step(self) -> Bool {
+        all i: Ix {
+            self.refused[i] ==> self.step[i] == Failed
+        }
+    }
+
     fn stuck_visible(self) -> Bool {
         self.phase == Stuck
         ==> exists j: Ix {
@@ -495,6 +521,7 @@ model fixed {
     const IN_DOUBT_WAITS = true;
     const DURABLE_PHASE = true;
     const RESEND_LIMIT = true;
+    const THROWN_REFUSAL_READ = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -504,6 +531,7 @@ model fixed {
         State::completed_applied_all,
         State::compensated_undid_all,
         State::stuck_visible,
+        State::refusal_fails_step,
     ];
     properties = [State::ends];
     fairness = [weakly_fair(fn(s: State) { s.work() })];
@@ -554,4 +582,17 @@ model compensated_before_outcome_known {
     invariants = [State::compensated_undid_all];
     properties = [];
     expect = invariant(State::compensated_undid_all);
+}
+
+// A transfer step between two accounts of one shard, refused for good
+// (insufficient funds): the shard throws the refusal, and the saga took
+// it for a call that failed. The step stayed in doubt and was sent again,
+// refused each time, until the saga was stuck for an operator, with
+// nothing to resolve.
+model thrown_refusal_in_doubt {
+    ..fixed;
+    const THROWN_REFUSAL_READ = false;
+    invariants = [State::refusal_fails_step];
+    properties = [];
+    expect = invariant(State::refusal_fails_step);
 }
