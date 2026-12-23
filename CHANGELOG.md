@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Checks: the queue and the idempotency-key rules are now checked
+  against their models as the lease rules are
+  (`test/kv/queue-trace.test.ts`, `idempotency-trace.test.ts`; runs
+  under `specs/traces/`), and three more models are proved by induction
+  (`proved` in `specs/queue.spock`, for any number of attempts;
+  `lease.spock`, for a run of any length; `kv-idempotency.spock`, for
+  any number of slots), each with the stronger invariant that carries
+  the proof.
 - Checks: three models are now proved by induction for every value of
   a constant, not searched at one size (`proved` in
   `specs/alarm-kept.spock`, `promotion-commit.spock` and

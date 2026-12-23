@@ -1,0 +1,8 @@
+{"action":"State::init","state":{"phase":"Stored","attempts":0,"claim":"None","hidden":false,"holding":[["A","None"],["B","None"]]}}
+{"action":"State::claim","args":["A"],"state":{"phase":"Stored","attempts":1,"claim":{"Some":1},"hidden":true,"holding":[["A",{"Some":1}],["B","None"]]}}
+{"action":"State::release","args":["A"],"state":{"phase":"Stored","attempts":1,"claim":"None","hidden":false,"holding":[["A","None"],["B","None"]]}}
+{"action":"State::claim","args":["B"],"state":{"phase":"Stored","attempts":2,"claim":{"Some":2},"hidden":true,"holding":[["A","None"],["B",{"Some":2}]]}}
+{"action":"State::lapse","state":{"phase":"Stored","attempts":2,"claim":{"Some":2},"hidden":false,"holding":[["A","None"],["B",{"Some":2}]]}}
+{"action":"State::release","args":["B"],"state":{"phase":"Stored","attempts":2,"claim":{"Some":2},"hidden":false,"holding":[["A","None"],["B","None"]]}}
+{"action":"State::claim","args":["A"],"state":{"phase":"Stored","attempts":3,"claim":{"Some":3},"hidden":true,"holding":[["A",{"Some":3}],["B","None"]]}}
+{"action":"State::release","args":["A"],"state":{"phase":"Dead","attempts":3,"claim":"None","hidden":false,"holding":[["A","None"],["B","None"]]}}

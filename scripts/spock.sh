@@ -18,11 +18,16 @@ bin="$(scripts/tool.sh spock)"
 if [ "$#" -eq 0 ]; then
   "$bin" fmt --check specs
   "$bin" check --quiet specs
-  # Runs of the real lease rules, recorded by test/kv/lease-trace.test.ts
-  # (which fails when the code no longer runs as recorded): each must be a
-  # behavior of the model, and together they take these actions.
-  exec "$bin" trace specs/lease.spock specs/traces/lease/*.jsonl \
+  # Runs of the real rules, recorded by test/kv/*-trace.test.ts (which
+  # fail when the code no longer runs as recorded): each must be a
+  # behavior of its model, and together they take these actions.
+  "$bin" trace specs/lease.spock specs/traces/lease/*.jsonl \
     --model traced --require-actions acquire,renew,release,write,tick
+  "$bin" trace specs/queue.spock specs/traces/queue/*.jsonl \
+    --model traced --require-all-actions
+  exec "$bin" trace specs/kv-idempotency.spock \
+    specs/traces/kv-idempotency/*.jsonl --model traced \
+    --require-actions single_write,keyed_call,begin,prepare,decide,give_up,commit,abort,finish
 else
   exec "$bin" "$@"
 fi

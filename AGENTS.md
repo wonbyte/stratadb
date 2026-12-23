@@ -216,8 +216,8 @@ operator-console`), inlined by `scripts/build-console.mjs`;
   clock, `order.ts` the order concurrent work takes effect in, `run.ts` the workload, `model.ts` the checkers; `scripts/sim.mjs`
   runs more seeds, `.github/workflows/sim.yml` nightly).
   `specs/`: spock models of the protocols; `specs/traces/`: runs of the
-  real code a test records (`test/kv/lease-trace.test.ts`), which the
-  check gives to `spock trace`.
+  real code a test records (`test/kv/*-trace.test.ts`: leases, queues,
+  one idempotency key), which the check gives to `spock trace`.
 - `.semguard/rules/*.dl`: one semguard rule per security invariant;
   `.semguard/fixture/`: a caught and an allowed example of each.
 - `scripts/`: `tool.sh`, `semguard.sh`, `semguard-ratchet.mjs`, `semguard-fixture.mjs`,

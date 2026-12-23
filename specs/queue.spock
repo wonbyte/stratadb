@@ -62,6 +62,11 @@ struct State {
     stale_accepted: Bool,
 }
 
+// An item gets at least one attempt (validated on enqueue).
+fn an_attempt() -> Bool {
+    MAX_ATTEMPTS >= 1
+}
+
 impl State {
     action init() -> State {
         State {
@@ -192,6 +197,17 @@ impl State {
         !self.stale_accepted
     }
 
+    // What makes the two above inductive (for `proved`): every claim
+    // counts an attempt and takes the next token, an item not acked has
+    // no ack counted, and only a stored item is hidden.
+    fn counted(self) -> Bool {
+        self.seq == self.attempts
+        && (self.phase != Acked ==> self.acks == 0)
+        && (self.hidden ==> self.phase == Stored && self.attempts >= 1)
+        && self.acks <= 1
+        && !self.stale_accepted
+    }
+
     fn stored(self) -> Bool {
         self.phase == Stored
     }
@@ -249,4 +265,33 @@ model lapsed_item_stuck {
     const LAPSED_RECLAIMABLE = false;
     invariants = [];
     expect = property(State::nothing_lost);
+}
+
+// The code as it is, for the runs of the real queue rules that
+// test/kv/queue-trace.test.ts records (specs/traces/queue/): `spock
+// trace` checks each recorded run against this model. No liveness: a
+// recorded run is finite.
+model traced {
+    ..fixed;
+    properties = [];
+    fairness = [];
+}
+
+// The same for any number of attempts: MAX_ATTEMPTS is left unbound, so
+// `spock check` proves the invariants by induction (spock prove), with
+// `counted` to carry the induction. (A proof covers no liveness:
+// `nothing_lost` stays with `fixed`.)
+model proved {
+    const CHECKS_CLAIM = true;
+    const ACK_DELETES = true;
+    const LAPSED_RECLAIMABLE = true;
+    assumptions = [an_attempt];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::acked_at_most_once,
+        State::only_the_current_claim,
+    ];
+    inductive = [State::counted];
+    deadlock = false;
 }

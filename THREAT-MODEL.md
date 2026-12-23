@@ -383,7 +383,8 @@ and the docs site do not ship in the Worker.
     commit: a slot's record under the key is the record of the commit that wrote there, and a key is never
     taken from a prepared part, by a write or by a lease or queue call (`src/kv/kv.ts` `commitKeys`,
     `src/kv/keyed.ts` `findKeyed`, `src/kv/txn.ts`); modelled in
-    `specs/kv-idempotency.spock` (`keyed_takes_key`). Collecting expired and superseded versions never changes what a reader
+    `specs/kv-idempotency.spock` (`keyed_takes_key`), proved for any number of slots (`proved`) and
+    checked against recorded runs of the real rules (test/kv/idempotency-trace.test.ts). Collecting expired and superseded versions never changes what a reader
     sees, so an overwritten value never comes back (`src/kv/kv.ts` `writeVersion`, `collectGarbage`);
     modelled in `specs/ttl-gc.spock`, and the order a batch takes rows in, in `specs/gc-batch.spock`.
   - The change feed (`GET /kv-changes`) shows only committed versions, each once, in commit order, and
@@ -758,7 +759,8 @@ and the docs site do not ship in the Worker.
     `src/shard/promotion.ts` `adoptSlots`, `src/routes/leases.ts` `fenceOf`; modelled in
     `specs/lease.spock` (a token per lease reset after a sweep, `token_reset_after_expiry`; a fence blind to
     expiry, `unfenced_write_after_expiry`; a promotion without the jump or keeping the leases), against
-    which `spock trace` checks recorded runs of the real rules (test/kv/lease-trace.test.ts); checked by
+    which `spock trace` checks recorded runs of the real rules (test/kv/lease-trace.test.ts), and proved
+    for a run of any length (`proved`); checked by
     semguard `scoped-data-routes` (the lease and queue routes check the scope first),
     `data-routes-call-allowed-rpcs` and `idempotent-retries` (every lease and queue write is keyed, so the
     router's retries replay), and `no-await-in-transactionSync`.
@@ -775,7 +777,9 @@ and the docs site do not ship in the Worker.
     it; a queue holds at most 10,000 items (`queue_full`). An enqueue under the client's idempotency key
     happens at most once while its record lasts (24 hours). Enforced: `src/kv/queues.ts`
     (`claimItems`, `ackItem`, `releaseItem`, `claimedWith`); modelled in `specs/queue.spock` (a late ack
-    accepted, `late_ack_accepted`; an ack that keeps the item; a lapsed item never claimed again).
+    accepted, `late_ack_accepted`; an ack that keeps the item; a lapsed item never claimed again), proved
+    for any number of attempts (`proved`) and checked against recorded runs of the real rules
+    (test/kv/queue-trace.test.ts).
 - sinks: shard SQL (`leases`, `queue_items`, `kv_commits`).
 
 ### S11 Guard rails for agents: approvals, budgets, minted tokens

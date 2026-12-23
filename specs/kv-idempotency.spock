@@ -340,6 +340,31 @@ impl State {
         }
     }
 
+    // What makes the four inductive (for `proved`): a part holds the key
+    // free, only a transaction deciding or decided to commit has written,
+    // a yes vote stands for a part and an applied one for a record, an
+    // acknowledged commit wrote, and nothing is acknowledged before the
+    // decision.
+    fn parts_and_votes(self) -> Bool {
+        self.all_or_nothing()
+        && self.records_match()
+        && self.key_not_taken()
+        && self.commit_can_finish()
+        && all s: Slot {
+            (self.part[s] ==> self.record[s] == None)
+            && (self.txn_wrote[s] ==> self.phase == Committing || self.phase == Committed)
+            && (
+                self.votes[s] == Some(Yes) && (self.phase == Idle || self.phase == Preparing)
+                ==> self.part[s]
+            )
+            && (self.votes[s] == Some(Applied) ==> self.record[s] == Some(Txn))
+            && (self.phase == Committing ==> self.txn_wrote[s] || self.part[s])
+            && (self.phase == Committing && s in self.acks ==> self.txn_wrote[s])
+            && (self.phase == Committed ==> self.txn_wrote[s])
+            && (s in self.acks ==> self.phase != Idle && self.phase != Preparing)
+        }
+    }
+
     fn key_not_taken(self) -> Bool {
         all s: Slot {
             self.part[s] ==> self.record[s] != Some(Other) && self.record[s] != Some(Keyed)
@@ -429,4 +454,32 @@ model keyed_takes_key_stuck {
     const KEYED_CHECKS_PARTS = false;
     invariants = [State::commit_can_finish];
     expect = invariant(State::commit_can_finish);
+}
+
+// The code as it is, for the runs of the real shard rules that
+// test/kv/idempotency-trace.test.ts records
+// (specs/traces/kv-idempotency/): `spock trace` checks each recorded run
+// against this model. The coordinator's steps there are the test's own.
+model traced {
+    ..fixed;
+}
+
+// The same for any number of slots, the single write in any of them:
+// Slot and FIRST are left unbound, so `spock check` proves the invariants
+// by induction (spock prove), with `parts_and_votes` to carry the
+// induction.
+model proved {
+    const COMMIT_KEYS_CHECKS_PARTS = true;
+    const COMMIT_PART_CHECKS_FINGERPRINT = true;
+    const KEYED_CHECKS_PARTS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::all_or_nothing,
+        State::records_match,
+        State::key_not_taken,
+        State::commit_can_finish,
+    ];
+    inductive = [State::parts_and_votes];
+    deadlock = false;
 }

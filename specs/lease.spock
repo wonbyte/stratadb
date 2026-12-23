@@ -78,6 +78,10 @@ fn later(a: Int, b: Int) -> Int {
     if a < b { b } else { a }
 }
 
+fn bounds() -> Bool {
+    MAX_T >= 0 && MAX_SEQ >= 0
+}
+
 impl State {
     action init() -> State {
         State {
@@ -261,6 +265,24 @@ impl State {
 
     // ---- What must hold -----------------------------------------------------
 
+    // What makes the three below inductive (for `proved`): the newest
+    // token is the slot's counter, a backup's counter is never ahead of
+    // it, and a lease's row names the newest token.
+    fn newest_is_seq(self) -> Bool {
+        self.newest == self.seq
+        && !self.reissued
+        && !self.outside_lease
+        && !self.stale_accepted
+        && match self.snapshot {
+            None => true,
+            Some(s) => s.seq <= self.seq,
+        }
+        && match self.row {
+            None => true,
+            Some(l) => l.token == self.newest,
+        }
+    }
+
     fn tokens_never_reissued(self) -> Bool {
         !self.reissued
     }
@@ -335,4 +357,25 @@ model traced {
     ..fixed;
     const MAX_T = 8;
     const MAX_SEQ = 8;
+}
+
+// The same for any length of run, any number of grants and any time to
+// live: MAX_T, MAX_SEQ and TTL are left unbound, so `spock check` proves
+// the invariants by induction (spock prove), with `newest_is_seq` to
+// carry the induction.
+model proved {
+    const TOKEN_FROM_SEQ = true;
+    const FENCE_CHECKS_EXPIRY = true;
+    const PROMOTION_JUMPS = true;
+    const PROMOTION_ENDS_LEASES = true;
+    assumptions = [bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::tokens_never_reissued,
+        State::fenced_writes_inside_lease,
+        State::no_stale_token_accepted,
+    ];
+    inductive = [State::newest_is_seq];
+    deadlock = false;
 }
