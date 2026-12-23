@@ -482,7 +482,8 @@ and the docs site do not ship in the Worker.
     an abort message leaves a hold a promotion restored, or an abort gave back, to the in-doubt check
     (`adopted_from` equal to its attempt; `markRestoredHolds`). Enforced: `src/ledger/ledger.ts`,
     `src/ledger/holds.ts` (`abortLeg`, `prepareLeg`), `src/coordinator/transfers.ts` (`resolve`, `prepare`),
-    `Shard.decideForgotten`, `Shard.promoteCopy`; modelled in `specs/transfer.spock` (a rewound shard
+    `Shard.decideForgotten`, `Shard.promoteCopy`; modelled in `specs/transfer.spock` (proved for any
+    number of attempts and messages with no shard rewound, `specs/proofs/transfer.spock`; a rewound shard
     with three messages in flight and two attempts, `rewound_wide`; and with the id reused for other
     accounts, `rewound_other_accounts`) and `specs/transfer-paths.spock` (both
     paths for one transfer id across a rebalance: at most once, and a lost leg put right, `heals`); that
@@ -522,7 +523,8 @@ and the docs site do not ship in the Worker.
     move's source serves again even when its target is gone for good. A placement's carve of a slot is
     such a move narrowed to a prefix (I60). Enforced: `src/slots/ownership.ts`
     `requireOwned`, `src/shard/slot-moves.ts` `requireFresh`, `requireNewerMove`, `src/shard/slot-rpcs.ts` (the slot
-    calls), `src/directory/moves.ts` (`moveOn`, `abortMove`); modelled in `specs/slot-moves.spock`, the copy of
+    calls), `src/directory/moves.ts` (`moveOn`, `abortMove`); modelled in `specs/slot-moves.spock` (searched
+    for two moves, three writes and two faults; not proved for any number), the copy of
     holds across a rollback in `specs/holds-paging.spock`, and the alarm working through moves while one
     fails for good in `specs/move-alarm.spock`; that no
     fence, version or sequence number is taken from the clock is checked by semguard `clock-orders-nothing`.

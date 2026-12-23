@@ -60,6 +60,10 @@ struct State {
     faults: Int,
 }
 
+fn bounds() -> Bool {
+    STEPS >= 0 && MAX_RUN >= 0
+}
+
 impl State {
     action init() -> State {
         State {
@@ -220,6 +224,31 @@ impl State {
 
     // ---- What must hold -------------------------------------------------------
 
+    // While a move is pending the alarm is set or a run is under way, never
+    // both, so the moves are never left without anyone to step them.
+    fn never_forgotten(self) -> Bool {
+        self.armed != self.running && self.pending(STUCK)
+    }
+
+    // A move's steps only ever go down, and STUCK's never.
+    fn steps_go_down(self, next: State) -> Bool {
+        next.left[STUCK] == self.left[STUCK]
+        && all m: Move {
+            0 <= next.left[m] && next.left[m] <= self.left[m]
+        }
+    }
+
+    // A run under way can always go on or end.
+    fn run_goes_on(self) -> Bool {
+        self.left[STUCK] == 1
+        && self.armed != self.running
+        && 0 <= self.steps
+        && self.steps <= MAX_RUN
+        && all m: Move {
+            0 <= self.left[m]
+        }
+    }
+
     fn others_pending(self) -> Bool {
         exists m: Move {
             m != STUCK && self.pending(m)
@@ -260,4 +289,19 @@ model stops_at_failure {
     ..finishes;
     const KEEP_GOING = false;
     expect = property(State::others_end);
+}
+
+// The safety half for any number of moves, steps, faults and run lengths,
+// proved by induction: the alarm is never lost, and no step undoes
+// another. That the other moves end is `finishes`, a search: a proof
+// covers no liveness.
+model proved {
+    const KEEP_GOING = true;
+    assumptions = [bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_forgotten];
+    step_properties = [State::steps_go_down];
+    inductive = [State::run_goes_on];
+    deadlock = false;
 }

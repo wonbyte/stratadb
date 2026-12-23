@@ -19,7 +19,7 @@ This repository runs no deployment. Operators deploy it by hand to their
 own accounts with Cloudflare's `cf` CLI (`cloudflare.config.ts` is the
 configuration; Wrangler stays for secrets, `wrangler tail` and
 rollbacks, and is what `cf` bundles with). GitHub Actions only builds and tests (`ci.yml`, and
-the nightly rollback check, `rollback.yml`) and publishes the client to npm (`client.yml`).
+the nightly rollback check, `rollback.yml`, and the slow proofs, `proofs.yml`) and publishes the client to npm (`client.yml`).
 
 ## Commands
 
@@ -30,7 +30,8 @@ npx vitest run test/core/retry.test.ts                  # one test file
 npx vitest run test/core/retry.test.ts -t "overloaded"  # tests whose name matches
 npm run sim -- --seeds 20 --from 1   # the cluster simulation, more seeds (3 run in the check)
 npm run sim -- --from 42 --seeds 1   # replay one failing seed (the failure prints this line)
-scripts/spock.sh                                   # specs formatted, every model, then the recorded traces
+scripts/spock.sh                                   # specs formatted, every model, the quicker proofs, then the recorded traces
+npm run proofs -- transfer                         # one slow proof of specs/proofs/ (all of them without a name; not in the check)
 scripts/spock.sh check specs/transfer.spock --model fixed   # one model
 scripts/spock.sh fmt specs                         # format the specs
 npm run compat             # this client against the oldest supported server
@@ -215,7 +216,9 @@ operator-console`), inlined by `scripts/build-console.mjs`;
   (the seeded cluster simulation: `world.ts` the faults and the virtual
   clock, `order.ts` the order concurrent work takes effect in, `run.ts` the workload, `model.ts` the checkers; `scripts/sim.mjs`
   runs more seeds, `.github/workflows/sim.yml` nightly).
-  `specs/`: spock models of the protocols; `specs/traces/`: runs of the
+  `specs/`: spock models of the protocols; `specs/proofs/`: the
+  proofs too slow for the check (`.github/workflows/proofs.yml` runs them
+  when a spec changes); `specs/traces/`: runs of the
   real code a test records (`test/kv/*-trace.test.ts`: leases, queues,
   one idempotency key), which the check gives to `spock trace`.
 - `.semguard/rules/*.dl`: one semguard rule per security invariant;
@@ -363,7 +366,15 @@ an unformatted spec), check it with
 `scripts/spock.sh lint specs/<file>.spock` (not part of the check; a
 large spec takes minutes, more with `--max-distinct`): an action or an
 arm that no model takes is a gap to close with a model, or, if it can't
-happen, a comment saying why. List
+happen, a comment saying why. Give it a model `proved` too: leave
+unbound what can be, set `deadlock = false`, state in `inductive` the
+facts that carry the induction, and run `scripts/spock.sh prove
+specs/<file>.spock --filter " proved" --workers 1` (the check can give a
+model only one worker, and a step can pass with more and not with one).
+The prover likes flat sets of tuples and one small action per kind of
+message; it takes no recursion, no `choose` and no `len()` past 2. First search the bounded model with the
+inductive facts as its `invariants`: a false one shows at once. A proof
+over about 15 s goes in `specs/proofs/`, named in `proofs.yml`. List
 it in docs/architecture.md "How it is verified", and name it in the
 invariant it models in THREAT-MODEL.md.
 

@@ -1,0 +1,36 @@
+// Three transfers, each between any two of three shards: FROM and TO are
+// left unbound but for `two_shards`, so spock proves the invariant by
+// induction, with `logged_in_order` to carry it. (That closing ends is
+// not proved: each round advances a cut, and a cut never passes its log.)
+
+type Shard =
+    | A
+    | B
+    | C
+
+type Txn =
+    | T1
+    | T2
+    | T3
+
+const FROM: Map<Txn, Shard>;
+const TO: Map<Txn, Shard>;
+
+use cluster_restore {
+    type Shard = Shard;
+    type Txn = Txn;
+    const FROM = FROM;
+    const TO = TO;
+    const CLOSE_CUT = true;
+    const ROUNDS = None;
+    const SETTLE_BY_OTHER_SIDE = true;
+}
+
+model proved {
+    assumptions = [cluster_restore::two_shards];
+    init = cluster_restore::State::init;
+    next = cluster_restore::State::next;
+    invariants = [cluster_restore::State::copies_consistent];
+    inductive = [cluster_restore::State::logged_in_order];
+    deadlock = false;
+}

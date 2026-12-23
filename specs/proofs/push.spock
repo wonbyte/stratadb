@@ -1,0 +1,26 @@
+// `fixed` for any number of commits: MAX_SEQ is left unbound, so spock proves the invariants by
+// induction, with `what_is_missing_is_coming` to carry it.
+
+const MAX_SEQ: Int;
+
+use push {
+    const MAX_SEQ = MAX_SEQ;
+    const CURSOR_AFTER_SEND = true;
+    const GAP_ON_CAP = true;
+    const SKIP_IMPORTS = true;
+    const MARK_PROMOTION = true;
+    const FLOOR = true;
+    const SEQ_CHECK = true;
+}
+
+model proved {
+    assumptions = [push::bounds];
+    init = push::State::init;
+    next = push::State::next;
+    invariants = [
+        push::State::converged,
+        push::State::one_pusher,
+    ];
+    inductive = [push::State::what_is_missing_is_coming];
+    deadlock = false;
+}

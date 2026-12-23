@@ -80,12 +80,18 @@ struct State {
     last_write: 0..=VERSIONS,
     values: Map<Ver, Option<Entry>>,
     pointer: Option<Pointer>,
-    // Pointer puts not landed yet, in any order.
-    pending: Set<Pointer>,
+    // Pointer puts not landed yet, in any order: each a version, and when
+    // it was confirmed current. (Pairs, not `Pointer`s: with a set of
+    // structs the prover gives up on `land` when it has one worker.)
+    pending: Set<(Ver, Time)>,
     // A confirmed read between looking in the cache and asking the shard:
     // the pointer's version and the cached value it found, if any.
     reading: Option<(Ver, Option<Entry>)>,
     served: Option<Served>,
+}
+
+fn bounds() -> Bool {
+    VERSIONS >= 1 && MAX_T >= 0 && MAX_STALE >= 0
 }
 
 impl State {
@@ -157,21 +163,20 @@ impl State {
     }
 
     // A background pointer put lands, or is lost.
-    action land(self, p: Pointer) -> State {
-        require p in self.pending;
-        let stamped = if STAMP_ON_LAND { Pointer { ver: p.ver, at: self.now } } else { p };
+    action land(self, ver: Ver, at: Time) -> State {
+        require (ver, at) in self.pending;
         Self {
             ..self,
-            pending: self.pending - {p},
-            pointer: Some(stamped),
+            pending: self.pending - {(ver, at)},
+            pointer: Some(Pointer { ver, at: if STAMP_ON_LAND { self.now } else { at } }),
         }
     }
 
-    action lose(self, p: Pointer) -> State {
-        require p in self.pending;
+    action lose(self, ver: Ver, at: Time) -> State {
+        require (ver, at) in self.pending;
         Self {
             ..self,
-            pending: self.pending - {p},
+            pending: self.pending - {(ver, at)},
         }
     }
 
@@ -222,10 +227,9 @@ impl State {
     // value entry put after a miss may store nothing.
     action ask(self, stored: Bool) -> State {
         require let Some((known, cached)) = self.reading;
-        let confirm = Pointer { ver: self.cur, at: self.now };
         let remembered = Self {
             ..self,
-            pending: self.pending | {confirm},
+            pending: self.pending | {(self.cur, self.now)},
         };
         let hit = match cached {
             None => false,
@@ -261,11 +265,46 @@ impl State {
             self.ask(true),
             self.ask(false),
             any v: Ver { self.plant(v), self.evict_value(v) },
-            any p: Pointer { self.land(p), self.lose(p) },
+            any ver: Ver,
+            at: Time { self.land(ver, at), self.lose(ver, at) },
         }
     }
 
     // ---- What must hold -----------------------------------------------------
+
+    // What makes the three below inductive (for `proved`): a version is
+    // superseded exactly when a later one is current, no later than now;
+    // and a pointer, landed or not, names a version that was current at
+    // its timestamp.
+    fn pointer_was_current(self, ver: Ver, at: Time) -> Bool {
+        at <= self.now
+        && ver <= self.cur
+        && match self.superseded[ver] {
+            None => true,
+            Some(t) => at <= t,
+        }
+    }
+
+    fn pointers_were_current(self) -> Bool {
+        match self.pointer {
+            None => true,
+            Some(p) => self.pointer_was_current(p.ver, p.at),
+        }
+    }
+
+    fn pending_were_current(self) -> Bool {
+        all (ver, at) in self.pending {
+            self.pointer_was_current(ver, at)
+        }
+    }
+
+    fn versions_in_order(self) -> Bool {
+        self.last_write <= self.cur
+        && self.superseded[self.cur] == None
+        && all v: Ver {
+            v > self.cur ==> self.superseded[v] == None
+        }
+    }
 
     fn confirmed_reads_are_true(self) -> Bool {
         match self.served {
@@ -328,4 +367,31 @@ model stamp_on_land {
     ..fixed;
     const STAMP_ON_LAND = true;
     expect = invariant(State::stale_reads_within_bound);
+}
+
+// The same for any number of versions, any length of run and any bound on
+// staleness: VERSIONS, MAX_T and MAX_STALE are left unbound, so spock
+// proves the invariants by induction, with `pointers_were_current`,
+// `pending_were_current` and `versions_in_order` to carry it.
+model proved {
+    const DIGEST = true;
+    const MIN_SNAPSHOT = true;
+    const STAMP_ON_LAND = false;
+    assumptions = [bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::confirmed_reads_are_true,
+        State::stale_reads_within_bound,
+        State::reads_see_own_writes,
+    ];
+    inductive = [
+        State::confirmed_reads_are_true,
+        State::stale_reads_within_bound,
+        State::reads_see_own_writes,
+        State::pointers_were_current,
+        State::pending_were_current,
+        State::versions_in_order,
+    ];
+    deadlock = false;
 }

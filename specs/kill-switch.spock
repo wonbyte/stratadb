@@ -361,6 +361,35 @@ impl State {
 
     // ---- What must hold -----------------------------------------------------
 
+    // What makes the three below inductive on the exact path (for
+    // `proved`): a write that can still land holds a ticket, and a drained
+    // answer found none, nor is one given after it.
+    fn can_land_holds_ticket(self) -> Bool {
+        !self.admitted_while_suspended
+        && !self.passed_after_reached
+        && !self.landed_after_drained
+        && (self.answered ==> self.suspended)
+        && all w: Write {
+            self.phase[w] != Checked
+            && self.phase[w] != ShardChecked
+            && (self.phase[w] == Admitted || self.phase[w] == Prepared ==> self.ticket[w])
+            && (self.answered && self.drained ==> !self.ticket[w])
+        }
+    }
+
+    // The same on the cached path (for `proved_cached`): a shard reached
+    // with no part in doubt has none after, and a drained answer needs it.
+    fn reached_and_settled(self) -> Bool {
+        !self.passed_after_reached
+        && !self.landed_after_drained
+        && (self.answered && self.drained ==> self.reached && !self.in_doubt_seen)
+        && all w: Write {
+            self.phase[w] != Checked
+            && self.phase[w] != ShardChecked
+            && (self.reached && !self.in_doubt_seen ==> self.phase[w] != Prepared)
+        }
+    }
+
     fn none_admitted_once_suspended(self) -> Bool {
         !self.admitted_while_suspended
     }
@@ -501,4 +530,16 @@ model lapse_while_running {
     const LEASE_OUTLIVES_WRITE = false;
     const SHARD_CHECK = false;
     expect = invariant(State::none_lands_after_drained);
+}
+
+// `fixed` and `cached`, proved by induction, each with the invariant
+// that carries it.
+model proved {
+    ..fixed;
+    inductive = [State::can_land_holds_ticket];
+}
+
+model proved_cached {
+    ..cached;
+    inductive = [State::reached_and_settled];
 }

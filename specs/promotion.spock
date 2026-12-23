@@ -170,6 +170,10 @@ struct State {
     map: Shard,
 }
 
+fn bounds() -> Bool {
+    MAX >= 0
+}
+
 impl State {
     action init() -> State {
         State {
@@ -324,6 +328,44 @@ impl State {
     }
 
     // ---- What must hold -----------------------------------------------------
+
+    // The sequence of the shard that owns the slot, or owned it last.
+    fn newest(self) -> Num {
+        if self.slot[Copy] == Owned { self.seq[Copy] } else { self.seq[Old] }
+    }
+
+    // What makes the two below inductive (for `proved`): every version was
+    // issued by the shard that owned the slot then, the values and the
+    // versions grow together, and whichever shard owns the slot has a
+    // sequence past every version issued.
+    fn owner_is_past_every_version(self) -> Bool {
+        0 <= self.writes
+        && 0 <= self.seq[Old]
+        && 0 <= self.seq[Copy]
+        && self.seq[Copy] <= MAX
+        && self.seq[Old] <= MAX
+        && 0 <= self.reported
+        && self.reported <= MAX
+        && self.writes <= MAX
+        && self.versions_unique()
+        && (
+            all p in self.issued {
+                p.1 <= self.writes && p.0 <= self.newest()
+            }
+        )
+        && self.slot[Copy] != Released
+        && match self.step {
+            Idle => self.slot[Old] == Owned && self.slot[Copy] == Absent,
+            Reading => self.slot[Old] == Owned && self.slot[Copy] == Absent,
+            Planned => self.slot[Old] == Owned && self.slot[Copy] == Absent,
+            Reported => false,
+            Fenced => self.slot[Old] == Released
+            && self.slot[Copy] == Absent
+            && self.reported == self.seq[Old],
+            Promoted => self.slot[Old] == Released && self.slot[Copy] == Owned,
+            Committed => self.slot[Old] == Released && self.slot[Copy] == Owned,
+        }
+    }
 
     fn versions_unique(self) -> Bool {
         all p in self.issued {
@@ -1289,6 +1331,44 @@ model fixed {
         State::versions_unique,
         State::one_owner,
     ];
+    deadlock = false;
+}
+
+// `fixed` for any number of writes: MAX is left unbound, so spock proves
+// the invariants by induction, with `owner_is_past_every_version` to carry
+// it. (The constants of the second part do not bear on it.)
+model proved {
+    assumptions = [bounds];
+    const JUMP = true;
+    const REPORT_IN_FENCE = true;
+    const FENCE_FIRST = true;
+    const DISCARD_CHECKS = true;
+    const ABANDON = true;
+    const COPIES = 1;
+    const PROMOS = 2;
+    const RUNS = 2;
+    const GENS = 2;
+    const FAULTS = 1;
+    const LATE = true;
+    const IDS = true;
+    const SERIAL = true;
+    const ONE_RUN = true;
+    const PLAN_CHECK = true;
+    const CHECK_ALL = true;
+    const MARK_FIRST = true;
+    const REOPEN = true;
+    const ROUNDS = true;
+    const STALE_ENDS = false;
+    const LATE_REOPENS = true;
+    const STUCK = false;
+    const FENCE_DEADLINE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::versions_unique,
+        State::one_owner,
+    ];
+    inductive = [State::owner_is_past_every_version];
     deadlock = false;
 }
 

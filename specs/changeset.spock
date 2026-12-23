@@ -281,6 +281,23 @@ impl State {
 
     // ---- What must hold -----------------------------------------------------
 
+    // What makes the five below inductive (for `proved`): one decision
+    // takes the change set out of pending, and until the record may be
+    // gone the shard's record says whether the writes were applied.
+    fn record_tells(self) -> Bool {
+        !self.approved_late
+        && !self.over_other
+        && self.applied <= 1
+        && (
+            self.status == Pending
+            ==> self.decisions == 0 && self.applied == 0 && !self.record_may_be_gone
+        )
+        && (self.status != Pending ==> self.decisions == 1)
+        && (self.key_recorded ==> self.applied == 1)
+        && (self.applied == 1 && !self.record_may_be_gone ==> self.key_recorded)
+        && self.outcome_says_what_happened()
+    }
+
     fn one_decision(self) -> Bool {
         self.decisions <= 1
     }
@@ -369,4 +386,10 @@ model no_send_limit {
     ..fixed;
     const SEND_LIMIT = false;
     expect = invariant(State::outcome_says_what_happened);
+}
+
+// `fixed`, proved by induction with `record_tells`.
+model proved {
+    ..fixed;
+    inductive = [State::record_tells];
 }

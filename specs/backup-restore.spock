@@ -37,8 +37,6 @@ type Key = 0..KEYS;
 
 type Lsn = 0..=MAX;
 
-type Pos = 1..=MAX;
-
 // The fixes: replay from the snapshot's start, not its end; prune the log
 // at the base's start, not its end; check for a gap before the target
 // (commit 4add856).
@@ -46,55 +44,72 @@ const REPLAY_FROM_START: Bool;
 const PRUNE_AT_START: Bool;
 const GAP_BEFORE_TARGET: Bool;
 
-struct Run {
-    start: Lsn,
-    pages: Map<Key, Option<Lsn>>,
-}
+// A complete snapshot, by the LSNs it started and ended at (two that agree
+// on both hold the same pages: only one that starts where it ends can be
+// taken twice).
+type Snap = (Lsn, Lsn);
 
-struct Snap {
-    start: Lsn,
-    end: Lsn,
-    pages: Map<Key, Lsn>,
-}
-
+// What a restore does: nothing, or it loads the pages and replays the
+// records after `seen` up to `applied`.
 type Restored =
     | Refused
-    | Got(Map<Key, Lsn>)
+    | Replayed(Lsn, Lsn)
 
 struct State {
     lsn: Lsn,
-    // The key each record wrote.
-    writes: Map<Pos, Key>,
+    // The change records: the key each wrote, and its LSN.
+    writes: Set<(Key, Lsn)>,
     // The log in R2 holds the records after `pruned` up to `shipped`.
     shipped: Lsn,
     pruned: Lsn,
-    running: Option<Run>,
+    // A snapshot under way: where it started, and the pages copied.
+    running: Bool,
+    start: Lsn,
+    copied: Set<(Key, Lsn)>,
+    // The complete snapshots, and the pages of each: the key, and the LSN of
+    // its last write.
     snaps: Set<Snap>,
+    pages: Set<(Lsn, Lsn, Key, Lsn)>,
     // Restores to an LSN from here on must work: the end of the newest
     // base a prune used (retention only ever moves forward).
     window: Lsn,
+}
+
+fn bounds() -> Bool {
+    MAX >= 0
 }
 
 impl State {
     action init() -> State {
         State {
             lsn: 0,
-            writes: {p -> 0 for p: Pos},
+            writes: {},
             shipped: 0,
             pruned: 0,
-            running: None,
+            running: false,
+            start: 0,
+            copied: {},
             snaps: {},
+            pages: {},
             window: 0,
         }
     }
 
-    // The LSN of the last write to `k` at or before `at`; 0 for none.
-    fn last_write(self, k: Key, at: Int) -> Int {
-        if at <= 0 { 0 } else if self.writes[at] == k { at } else { self.last_write(k, at - 1) }
+    // Whether `k` was written after `from`, up to `to`.
+    fn written(self, k: Key, from: Lsn, to: Lsn) -> Bool {
+        exists p: Lsn {
+            from < p && p <= to && (k, p) in self.writes
+        }
     }
 
-    fn state_at(self, at: Int) -> Map<Key, Lsn> {
-        {k -> self.last_write(k, at) for k: Key}
+    fn a_write(self, k: Key, v: Lsn) -> Bool {
+        v == 0 || (1 <= v && (k, v) in self.writes)
+    }
+
+    // Whether `v` is the LSN of the last write to `k` at or before `at` (0
+    // for none): the key's state as of `at`.
+    fn last_write(self, k: Key, v: Lsn, at: Lsn) -> Bool {
+        v <= at && self.a_write(k, v) && !self.written(k, v, at)
     }
 
     // ---- The shard ----------------------------------------------------------
@@ -104,7 +119,7 @@ impl State {
         Self {
             ..self,
             lsn: self.lsn + 1,
-            writes: self.writes.update(self.lsn + 1, k),
+            writes: self.writes | {(k, self.lsn + 1)},
         }
     }
 
@@ -117,63 +132,62 @@ impl State {
     }
 
     action snap_start(self) -> State {
-        require self.running == None;
+        require !self.running;
         Self {
             ..self,
-            running: Some(Run { start: self.lsn, pages: {k -> None for k: Key} }),
+            running: true,
+            start: self.lsn,
         }
     }
 
-    // Pages in table order, each as of now.
-    action snap_page(self, k: Key) -> State {
-        require let Some(run) = self.running;
-        require run.pages[k] == None;
+    fn page_copied(self, k: Key) -> Bool {
+        exists v: Lsn {
+            (k, v) in self.copied
+        }
+    }
+
+    // Pages in table order, each as of now (`v`, the key's last write).
+    action snap_page(self, k: Key, v: Lsn) -> State {
+        require self.running && !self.page_copied(k);
         require all j: Key {
-            j < k ==> run.pages[j] != None
+            j < k ==> self.page_copied(j)
         };
+        require self.last_write(k, v, self.lsn);
         Self {
             ..self,
-            running:
-                Some(Run {
-                    ..run,
-                    pages: run.pages.update(k, Some(self.last_write(k, self.lsn))),
-                }),
+            copied: self.copied | {(k, v)},
         }
     }
 
     // Ships the log up to the end, then writes the manifest.
     action snap_end(self) -> State {
-        require let Some(run) = self.running;
-        require all k: Key {
-            run.pages[k] != None
+        require self.running
+        && all k: Key {
+            self.page_copied(k)
         };
-        // Every page is shipped (the `require` above), so `spock lint`
-        // reports the `None` arm as never taken.
-        let pages = {
-            k -> (
-                match run.pages[k] {
-                    Some(v) => v,
-                    None => 0,
-                }
-            ) for k: Key
-        };
+        let start = self.start;
+        let end = self.lsn;
         Self {
             ..self,
             shipped: self.lsn,
-            running: None,
-            snaps: self.snaps | {Snap { start: run.start, end: self.lsn, pages: pages }},
+            running: false,
+            start: 0,
+            copied: {},
+            snaps: self.snaps | {(start, end)},
+            pages: self.pages | {(start, end, p.0, p.1) for p in self.copied},
         }
     }
 
-    // Time passes until `base` is the newest snapshot outside the window.
-    action prune(self) -> State {
-        let base = one_of(self.snaps);
-        require base.end >= self.window;
-        let upto = if PRUNE_AT_START { base.start } else { base.end };
+    // Time passes until (start, end) is the newest snapshot outside the
+    // window.
+    action prune(self, start: Lsn, end: Lsn) -> State {
+        require (start, end) in self.snaps && end >= self.window;
+        let upto = if PRUNE_AT_START { start } else { end };
         Self {
             ..self,
-            window: base.end,
-            snaps: {s for s in self.snaps if s.start >= base.start},
+            window: end,
+            snaps: {p for p in self.snaps if p.0 >= start},
+            pages: {p for p in self.pages if p.0 >= start},
             pruned: if upto > self.pruned { upto } else { self.pruned },
         }
     }
@@ -183,37 +197,47 @@ impl State {
             self.ship(),
             self.snap_start(),
             self.snap_end(),
-            self.prune(),
-            any k: Key { self.write(k), self.snap_page(k) },
+            any s: Lsn,
+            e: Lsn {
+                self.prune(s, e)
+            },
+            any k: Key {
+                self.write(k)
+            },
+            any k: Key,
+            v: Lsn {
+                self.snap_page(k, v)
+            },
         }
     }
 
     // ---- The restore --------------------------------------------------------
 
-    // The newest complete snapshot that ended at or before `target`.
-    fn chosen(self, target: Int) -> Option<Snap> {
-        let fit = {s for s in self.snaps if s.end <= target};
-        if fit.len() == 0 {
-            None
-        } else {
-            Some(
-                choose s in fit {
-                    all t in fit {
-                        t.start <= s.start
-                    }
-                }
-            )
+    // Whether a restore to `target` takes the snapshot (s, e): the newest
+    // complete one that ended at or before it.
+    fn chosen(self, s: Lsn, e: Lsn, target: Lsn) -> Bool {
+        (s, e) in self.snaps
+        && e <= target
+        && all t: Lsn,
+        u: Lsn {
+            (t, u) in self.snaps && u <= target ==> t <= s
         }
     }
 
-    fn restore(self, target: Int) -> Restored {
-        let snap = self.chosen(target);
-        let (base, seen, end) = match snap {
-            Some(s) => (s.pages, if REPLAY_FROM_START { s.start } else { s.end }, s.end),
-            None => ({k -> 0 for k: Key}, 0, 0),
-        };
+    // Whether no snapshot ended at or before `target`: the restore replays
+    // the log from its beginning.
+    fn none_fits(self, target: Lsn) -> Bool {
+        all s: Lsn,
+        e: Lsn {
+            (s, e) in self.snaps ==> e > target
+        }
+    }
+
+    // A restore to `target` from a snapshot (start, end).
+    fn restore(self, start: Lsn, end: Lsn, target: Lsn) -> Restored {
+        let seen = if REPLAY_FROM_START { start } else { end };
         // The first record in R2 after `seen`.
-        let first = if self.pruned + 1 > seen + 1 { self.pruned + 1 } else { seen + 1 };
+        let first = if self.pruned > seen { self.pruned + 1 } else { seen + 1 };
         let records = first <= self.shipped;
         let gap = records && first > seen + 1 && target > seen;
         let beyond = records && first > target;
@@ -221,7 +245,7 @@ impl State {
             Refused
         } else if !GAP_BEFORE_TARGET && beyond {
             // Stops "at the target" with nothing replayed.
-            if seen < end { Refused } else { Got(base) }
+            if seen < end { Refused } else { Replayed(seen, seen) }
         } else if gap {
             Refused
         } else {
@@ -232,39 +256,126 @@ impl State {
             } else {
                 target
             };
-            if applied < target || applied < end {
-                Refused
-            } else {
-                Got(
-                    {
-                        k -> (
-                            if self.last_write(k, applied) > seen {
-                                self.last_write(k, applied)
-                            } else {
-                                base[k]
-                            }
-                        ) for k: Key
-                    }
-                )
-            }
+            if applied < target || applied < end { Refused } else { Replayed(seen, applied) }
         }
     }
 
     // ---- What must hold -----------------------------------------------------
 
+    // Whether a restore gives each key its state as of `t`: a key written in
+    // the records replayed has its last write there, another its page.
+    fn exact(self, start: Lsn, end: Lsn, t: Lsn) -> Bool {
+        match self.restore(start, end, t) {
+            Refused => true,
+            Replayed(seen, applied) => (
+                all k: Key {
+                    self.written(k, seen, applied) ==> !self.written(k, applied, t)
+                }
+            )
+            && all k: Key,
+            v: Lsn {
+                (self.page(start, end, k, v) && !self.written(k, seen, applied))
+                ==> self.last_write(k, v, t)
+            },
+        }
+    }
+
+    // The page a restore starts `k` from: the snapshot's, or absent when it
+    // takes none (from LSN 0 to 0).
+    fn page(self, start: Lsn, end: Lsn, k: Key, v: Lsn) -> Bool {
+        if (start, end) in self.snaps { (start, end, k, v) in self.pages } else { v == 0 }
+    }
+
     fn restores_exactly(self) -> Bool {
-        all t: Lsn {
-            t <= self.lsn
-            ==> match self.restore(t) {
-                Refused => true,
-                Got(m) => m == self.state_at(t),
+        (
+            all t: Lsn {
+                (t <= self.lsn && self.none_fits(t)) ==> self.exact(0, 0, t)
             }
+        )
+        && all t: Lsn,
+        s: Lsn,
+        e: Lsn {
+            (t <= self.lsn && self.chosen(s, e, t)) ==> self.exact(s, e, t)
         }
     }
 
     fn window_restorable(self) -> Bool {
-        all t: Lsn {
-            (self.window <= t && t <= self.shipped) ==> self.restore(t) != Refused
+        (
+            all t: Lsn {
+                (self.window <= t && t <= self.shipped && self.none_fits(t))
+                ==> self.restore(0, 0, t) != Refused
+            }
+        )
+        && all t: Lsn,
+        s: Lsn,
+        e: Lsn {
+            (self.window <= t && t <= self.shipped && self.chosen(s, e, t))
+            ==> self.restore(s, e, t) != Refused
+        }
+    }
+
+    // What makes the two above inductive (for `proved`): every page of a
+    // snapshot is as of a moment of its run, the log still holds what
+    // follows each snapshot's start, and the base of the last prune is
+    // still there.
+    fn snapshots_and_log_meet(self) -> Bool {
+        (
+            all k: Key,
+            p: Lsn {
+                (k, p) in self.writes ==> 1 <= p && p <= self.lsn
+            }
+        )
+        && 0 <= self.pruned
+        && self.pruned <= self.shipped
+        && self.shipped <= self.lsn
+        && 0 <= self.window
+        && self.window <= self.shipped
+        && (
+            (self.pruned == 0 && self.window == 0)
+            || exists s: Lsn {
+                (s, self.window) in self.snaps
+            }
+        )
+        && (
+            all s: Lsn,
+            e: Lsn {
+                (s, e) in self.snaps ==> self.pruned <= s && s <= e && e <= self.shipped
+            }
+        )
+        && (
+            all s: Lsn,
+            e: Lsn,
+            k: Key,
+            v: Lsn {
+                (s, e, k, v) in self.pages ==> (s, e) in self.snaps && v <= e && self.a_write(k, v)
+            }
+        )
+        && (
+            all s: Lsn,
+            e: Lsn,
+            k: Key,
+            v: Lsn,
+            p: Lsn {
+                ((s, e, k, v) in self.pages && v < p && p <= s) ==> !((k, p) in self.writes)
+            }
+        )
+        && (self.running ==> self.pruned <= self.start && self.start <= self.lsn)
+        && (
+            all s: Lsn,
+            e: Lsn {
+                self.running && (s, e) in self.snaps ==> e <= self.start
+            }
+        )
+        && (
+            all k: Key,
+            v: Lsn {
+                (k, v) in self.copied ==> self.running && v <= self.lsn && self.a_write(k, v)
+            }
+        )
+        && all k: Key,
+        v: Lsn,
+        p: Lsn {
+            ((k, v) in self.copied && v < p && p <= self.start) ==> !((k, p) in self.writes)
         }
     }
 }
@@ -310,4 +421,22 @@ model target_before_gap {
     const GAP_BEFORE_TARGET = false;
     invariants = [State::restores_exactly];
     expect = invariant(State::restores_exactly);
+}
+
+// `fixed` for any number of writes: MAX is left unbound, so spock proves
+// the invariants by induction, with `snapshots_and_log_meet` to carry it.
+model proved {
+    const KEYS = 2;
+    const REPLAY_FROM_START = true;
+    const PRUNE_AT_START = true;
+    const GAP_BEFORE_TARGET = true;
+    assumptions = [bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::restores_exactly,
+        State::window_restorable,
+    ];
+    inductive = [State::snapshots_and_log_meet];
+    deadlock = false;
 }

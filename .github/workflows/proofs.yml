@@ -1,0 +1,55 @@
+# The proofs that take too long for `npm run check` (specs/proofs/;
+# docs/architecture.md, "How it is verified"): spock proves the invariants
+# of the riskiest protocols by induction, for any number of attempts,
+# messages or commits. The check still searches the same specs at a
+# small size, and runs every quicker proof.
+#
+# A proof depends on nothing but the specs, the pinned spock and the script
+# that runs it, so this runs only when one of them changes, one job per
+# proof. Run one here with `npm run proofs -- transfer`. Like ci.yml it
+# only reads the code: nothing deploys or talks to Cloudflare, and the
+# workflow holds no secret.
+
+name: Proofs
+
+on:
+  pull_request:
+    paths:
+      - "specs/**.spock"
+      - "scripts/spock.sh"
+      - "scripts/tool.sh"
+      - ".github/workflows/proofs.yml"
+  push:
+    branches: [main]
+    paths:
+      - "specs/**.spock"
+      - "scripts/spock.sh"
+      - "scripts/tool.sh"
+      - ".github/workflows/proofs.yml"
+  workflow_dispatch:
+
+# The job's GITHUB_TOKEN can only read the repository's code.
+permissions:
+  contents: read
+
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    # Always bounded, so a hung job cannot run for hours.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every file of specs/proofs/ (test/repo/repo-config.test.ts).
+        proof: [cluster-restore, gc-batch, push, transfer]
+    steps:
+      # Pinned to a full commit SHA, as in ci.yml.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The proofs need no npm package, only spock's pinned, checksummed
+      # release, which scripts/tool.sh fetches.
+      - env:
+          PROOF: ${{ matrix.proof }}
+        run: scripts/spock.sh proofs "$PROOF"

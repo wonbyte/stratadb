@@ -19,8 +19,9 @@
 // the slot; it answers cursor_expired when the cursor is below the slot's
 // snapshot floor (rows above it may be gone) or above its sequence (not
 // this slot's history); otherwise it returns the rows above the cursor in
-// sequence order, at most LIMIT of them (whole commits: one row each
-// here), and moves the cursor to the last one returned when it stopped
+// sequence order, stopping early after any of them (the page's limit of
+// rows, bytes or rows looked at; whole commits: one row each here), and
+// moves the cursor to the last one returned when it stopped
 // early, or to the slot's sequence when it returned all of them.
 //
 // What must hold:
@@ -34,7 +35,7 @@
 // The variants:
 //   Fixed             the code.
 //   AdvanceToHead     the cursor moves to the slot's sequence even when the
-//                     page stopped at LIMIT: the rest of the page is skipped.
+//                     page stopped early: the rest of the page is skipped.
 //   ReadBeforeLanded  the move's target serves the slot while it imports:
 //                     a page carries the slot's sequence (the source's,
 //                     when the page was read) ahead of the rows of later
@@ -61,7 +62,6 @@
 // committing each in its own slot at its own time.
 
 const MAX_SEQ: Int;
-const LIMIT: Int;
 const VARIANT: Variant;
 
 type Variant =
@@ -112,6 +112,10 @@ fn empty(held: Held) -> Copy {
 
 fn max(a: Int, b: Int) -> Int {
     if a > b { a } else { b }
+}
+
+fn bounds() -> Bool {
+    MAX_SEQ >= 0
 }
 
 impl State {
@@ -288,27 +292,40 @@ impl State {
     }
 
     // One GET /kv-changes of slot s with the reader's cursor, answered by
-    // shard x.
-    action read(self, x: Shard, s: Slot) -> State {
+    // shard x. The page stops early after row `stop`, or (None) returns
+    // every newer row.
+    action read(self, x: Shard, s: Slot, stop: Option<Commit>) -> State {
         let c = self.copies[x][s];
         require !self.expired[s];
         require self.serves(c);
         let from = self.cursor[s];
         if from < c.floor || from > c.seq {
+            require stop == None;
             Self {
                 ..self,
                 expired: self.expired.update(s, true),
             }
         } else {
             let newer = {v for v in c.rows if v > from};
-            let page = {v for v in newer if {w for w in newer if w < v}.len() < LIMIT};
-            let more = newer.len() > LIMIT;
+            let more = stop != None;
+            let last = match stop {
+                Some(v) => v,
+                None => c.seq,
+            };
+            require stop == None
+            || (
+                last in newer
+                && exists w in newer {
+                    w > last
+                }
+            );
+            let page = {v for v in newer if v <= last};
             let pending = VARIANT == DeliverPrepared && self.prepared[s] && !more;
             let shown = if pending { page | {c.seq + 1} } else { page };
             let next = if pending {
                 c.seq + 1
             } else if more && VARIANT != AdvanceToHead {
-                page.max()
+                last
             } else {
                 c.seq
             };
@@ -331,16 +348,55 @@ impl State {
             self.freeze(),
             self.activate(),
             any x: Shard,
-            s: Slot { self.commit(x, s), self.commit_part(x, s), self.read(x, s), },
+            s: Slot { self.commit(x, s), self.commit_part(x, s), self.read(x, s, None), },
             any x: Shard,
             s: Slot,
-            v: Commit {
-                self.collect(x, s, v)
-            },
+            v: Commit { self.collect(x, s, v), self.read(x, s, Some(v)), },
         }
     }
 
     // ---- What must hold -----------------------------------------------------
+
+    // The shard whose copy of a slot is the slot's history.
+    fn home(self, s: Slot) -> Shard {
+        if self.copies[B][s].held == Owned { B } else { A }
+    }
+
+    // What makes the three below inductive (for `proved`): one shard at a
+    // time holds each slot's history, whose rows are the committed ones,
+    // each still there unless the floor is at or above it; and the reader
+    // was delivered only rows at or below its cursor.
+    fn floor_tells_what_is_gone(self) -> Bool {
+        !self.dup
+        && self.no_gap()
+        && self.copies[A][2].held == NotHeld
+        && self.copies[B][2].held == Owned
+        && (
+            match self.copies[A][1].held {
+                Owned => self.copies[B][1].held == NotHeld || self.copies[B][1].held == Importing,
+                Exporting => self.copies[B][1].held == Importing,
+                Importing => false,
+                NotHeld => self.copies[B][1].held == Owned,
+            }
+        )
+        && all s: Slot {
+            let c = self.copies[self.home(s)][s];
+            0 <= c.floor && c.floor <= c.seq && 0 <= self.cursor[s] && self.cursor[s] <= c.seq
+        }
+        && all s: Slot,
+        v in self.committed[s] {
+            let c = self.copies[self.home(s)][s];
+            1 <= v && v <= c.seq && (v > c.floor ==> v in c.rows)
+        }
+        && all s: Slot,
+        v in self.copies[self.home(s)][s].rows {
+            v in self.committed[s]
+        }
+        && all s: Slot,
+        v in self.delivered[s] {
+            v in self.committed[s] && v <= self.cursor[s]
+        }
+    }
 
     fn no_gap(self) -> Bool {
         all s: Slot {
@@ -364,11 +420,9 @@ impl State {
     }
 }
 
-// Three commits a slot, pages of one row: a page stops early whenever two
-// rows wait.
+// Three commits a slot, a page stopping after any row.
 model fixed {
     const MAX_SEQ = 3;
-    const LIMIT = 1;
     const VARIANT = Fixed;
     init = State::init;
     next = State::next;
@@ -380,13 +434,7 @@ model fixed {
     deadlock = false;
 }
 
-// Pages of two rows.
-model fixed_limit_two {
-    ..fixed;
-    const LIMIT = 2;
-}
-
-// A page that stops at LIMIT but hands back the head: two commits, one
+// A page that stops early but hands back the head: two commits, one
 // read of one row, and the second is never seen.
 model advance_to_head {
     ..fixed;
@@ -415,4 +463,21 @@ model deliver_prepared {
     ..fixed;
     const VARIANT = DeliverPrepared;
     expect = invariant(State::only_committed);
+}
+
+// The same for any number of commits: MAX_SEQ is left unbound, so spock
+// proves the invariants by induction, with `floor_tells_what_is_gone` to
+// carry it.
+model proved {
+    const VARIANT = Fixed;
+    assumptions = [bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_gap,
+        State::only_committed,
+        State::once,
+    ];
+    inductive = [State::floor_tells_what_is_gone];
+    deadlock = false;
 }

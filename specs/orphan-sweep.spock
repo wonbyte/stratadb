@@ -161,6 +161,23 @@ impl State {
 
     // ---- What must hold -----------------------------------------------------
 
+    // What makes it inductive (for `proved`): where the row is at each
+    // step of the move, and that while the fence would still pass, a
+    // shard asked that has the row was heard to have it.
+    fn asked_under_one_map(self) -> Bool {
+        self.sweep != Trashed
+        && (self.map_version == 1) == (self.move_pc == Committed || self.move_pc == Released)
+        && (A in self.rows) == (self.move_pc != Released)
+        && (B in self.rows) == (self.move_pc != NoMove)
+        && (self.sweep == Asking && self.fence == 1 ==> self.move_pc == Released)
+        && (
+            self.sweep == Asking && !self.moving() && self.map_version == self.fence
+            ==> all s in self.asked {
+                s in self.rows ==> self.found
+            }
+        )
+    }
+
     fn referenced_never_trashed(self) -> Bool {
         self.sweep != Trashed || self.rows == {}
     }
@@ -180,4 +197,10 @@ model unfenced {
     ..fenced;
     const FENCED = false;
     expect = invariant(State::referenced_never_trashed);
+}
+
+// `fenced`, proved by induction with `asked_under_one_map`.
+model proved {
+    ..fenced;
+    inductive = [State::asked_under_one_map];
 }

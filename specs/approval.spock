@@ -200,6 +200,25 @@ impl State {
 
     // ---- What must hold -----------------------------------------------------
 
+    // What makes the five below inductive (for `proved`): one decision
+    // takes the approval out of pending, never late; a refused one alone
+    // aborts the attempt; a prepared attempt holds its legs until it
+    // ends; money moved exactly when it committed.
+    fn decided_once(self) -> Bool {
+        !self.approved_late
+        && (self.approval == Pending ==> self.decisions == 0 && self.txn == Preparing)
+        && (self.approval != Pending ==> self.decisions == 1)
+        && (self.approval == Approved ==> self.txn != Aborting && self.txn != Aborted)
+        && (
+            self.approval == Rejected || self.approval == Expired
+            ==> self.txn == Aborting || self.txn == Aborted
+        )
+        && (self.txn == Committing ==> self.held)
+        && (self.txn == Preparing && self.prepared ==> self.held)
+        && (self.txn == Aborted ==> !self.held)
+        && self.moves == (if self.txn == Committed { 1 } else { 0 })
+    }
+
     fn committing_holds(self) -> Bool {
         self.txn != Committing || self.held
     }
@@ -253,4 +272,10 @@ model no_compare_and_set {
     ..fixed;
     const DECISIONS_CAS = false;
     expect = invariant(State::one_decision);
+}
+
+// `fixed`, proved by induction with `decided_once`.
+model proved {
+    ..fixed;
+    inductive = [State::decided_once];
 }

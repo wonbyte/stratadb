@@ -104,6 +104,13 @@ fn conf(v: Ver) -> Conf {
     }
 }
 
+// What the docs ask of the operator: the change is deployed once the
+// record and the map are everywhere; or, on a deployment from before the
+// record (none was configured), at any time.
+fn as_documented() -> Bool {
+    (LEGACY ==> OLD == NoJurisdiction) && (CHANGE == Propagated || LEGACY)
+}
+
 impl State {
     action init() -> State {
         State {
@@ -231,6 +238,35 @@ impl State {
         }
     }
 
+    // What makes it inductive (for `proved`): everything is recorded and
+    // created in the old version's jurisdiction, and by the time the new
+    // one serves, every location sees the map and, unless none was
+    // configured, the record.
+    fn all_in_the_first(self) -> Bool {
+        (
+            all c in self.created {
+                c == OLD
+            }
+        )
+        && (self.record == None || self.record == Some(OLD))
+        && (self.map && self.record == None ==> OLD == NoJurisdiction)
+        && (self.record != None ==> self.map)
+        && (LEGACY ==> self.map)
+        && (New in self.live ==> self.deployed)
+        && (self.deployed ==> self.map)
+        && (
+            all l: Loc {
+                (self.rec_seen[l] == None || self.rec_seen[l] == self.record)
+                && (self.deployed || LEGACY ==> self.map_seen[l])
+                && (self.deployed && OLD != NoJurisdiction ==> self.rec_seen[l] != None)
+            }
+        )
+        && all l: Loc,
+        v: Ver {
+            (l, v) in self.agreed ==> conf(v) == OLD && self.record != None
+        }
+    }
+
     fn one_jurisdiction(self) -> Bool {
         self.created.len() <= 1
     }
@@ -318,4 +354,19 @@ model legacy_no_map_check {
     ..fixed_legacy;
     const MAP_CHECK = false;
     expect = invariant(State::one_jurisdiction);
+}
+
+// Every `fixed` model at once, for any number of locations and any two
+// jurisdictions: Loc, OLD, NEW, LEGACY and CHANGE are left unbound but for
+// `as_documented`, so spock proves the invariant by induction, with
+// `all_in_the_first` to carry it.
+model proved {
+    const MAP_CHECK = true;
+    const SERVE_UNRECORDED_ANY = false;
+    assumptions = [as_documented];
+    init = State::init;
+    next = State::next;
+    invariants = [State::one_jurisdiction];
+    inductive = [State::all_in_the_first];
+    deadlock = false;
 }

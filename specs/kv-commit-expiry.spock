@@ -361,6 +361,31 @@ impl State {
 
     // ---- What must hold -----------------------------------------------------
 
+    // What makes the two below inductive (for `proved`): every slot has
+    // applied each finished sending exactly once; the one under way, where
+    // its part is gone; and a sending begins only with no live record.
+    fn applied_once_per_sending(self) -> Bool {
+        0 <= self.attempts
+        && (self.phase != Idle ==> self.attempts >= 1)
+        && all s: Slot {
+            match self.phase {
+                Idle => !self.part[s] && self.record[s] != Live && self.applied[s] == self.attempts,
+                Preparing => self.record[s] != Live
+                && self.applied[s] == self.attempts - 1
+                && self.votes[s] != Some(Applied)
+                && !(s in self.acks)
+                && (self.votes[s] == Some(Yes) ==> self.part[s]),
+                Committing => (s in self.acks ==> !self.part[s])
+                && if self.part[s] {
+                    self.record[s] != Live && self.applied[s] == self.attempts - 1
+                } else {
+                    self.applied[s] == self.attempts
+                },
+                Committed => !self.part[s] && self.applied[s] == self.attempts,
+            }
+        }
+    }
+
     fn whole(self) -> Bool {
         self.phase == Committed
         ==> all s: Slot {
@@ -416,6 +441,35 @@ model fixed {
         State::whole,
         State::parts_applied,
     ];
+    deadlock = false;
+}
+
+// `fixed` for any number of slots, sendings and faults: Slot, ATTEMPTS
+// and FAULTS are left unbound, so spock proves the invariants by
+// induction, with `applied_once_per_sending` to carry it. (The constants
+// of the second part do not bear on it.)
+model proved {
+    const EXPIRED_IS_ABSENT = true;
+    const FINISH_TOLERATES_GONE = true;
+    const OWNER_FIRST = true;
+    const MAX_ATTEMPT = 1;
+    const OLDER_PART = true;
+    const TOMBSTONE = true;
+    const ADOPT_PART = true;
+    const LATE_PREPARE = false;
+    const AGE_GUARD = true;
+    const LATE_ABORT = false;
+    const OWN_ABORTS = true;
+    const RESTORED_INQUIRY = true;
+    const REUSE = false;
+    const REUSE_GUARD = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::whole,
+        State::parts_applied,
+    ];
+    inductive = [State::applied_once_per_sending];
     deadlock = false;
 }
 

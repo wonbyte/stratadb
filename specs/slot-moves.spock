@@ -234,6 +234,13 @@ struct Move {
     skip: Bool,
 }
 
+// The answer of a call that lands: it reaches the step waiting for it, or
+// is lost on the way; or no step waits for it any more.
+type Answer =
+    | Heard
+    | Lost
+    | Unawaited
+
 // The step the Directory is running, in memory: the state it started
 // from, how many of its calls have answered, and the page it read.
 struct Run {
@@ -637,30 +644,6 @@ fn serves(s: Sh) -> Bool {
     s.slot == Owned || (!FREEZE && s.slot == Exporting)
 }
 
-fn fence_of(c: Call) -> Fence {
-    match c {
-        BeginImport(f) => f,
-        BeginTracking(f) => f,
-        ExportPage(f) => f,
-        ImportPage(f, _) => f,
-        BeginExport(f) => f,
-        ExportDelta(f) => f,
-        Activate(f) => f,
-        Release(f) => f,
-        AbortImport(f) => f,
-        AbortExport(f) => f,
-    }
-}
-
-// The two reads, which record nothing.
-fn reads(c: Call) -> Bool {
-    match c {
-        ExportPage(_) => true,
-        ExportDelta(_) => true,
-        _ => false,
-    }
-}
-
 fn is_abort_import(c: Call) -> Bool {
     match c {
         AbortImport(_) => true,
@@ -668,32 +651,22 @@ fn is_abort_import(c: Call) -> Bool {
     }
 }
 
-fn handle_call(s: Sh, c: Call) -> (Sh, Res) {
-    match c {
-        BeginImport(f) => begin_import(s, f),
-        BeginTracking(f) => begin_tracking(s, f),
-        ExportPage(f) => export_page(s, f),
-        ImportPage(f, p) => import_page(s, f, p),
-        BeginExport(f) => begin_export(s, f),
-        ExportDelta(f) => export_delta(s, f),
-        Activate(f) => activate(s, f),
-        Release(f) => release(s, f),
-        AbortImport(f) => abort_import(s, f),
-        AbortExport(f) => abort_export(s, f),
-    }
+// A read in one transaction: refused when older than the slot's fence. It
+// records nothing.
+fn fenced_read(s: Sh, f: Fence, read: (Sh, Res)) -> (Sh, Res) {
+    if fresh(s, f) { read } else { (s, Refused) }
 }
 
-// A call in one transaction: refused when older than the slot's fence,
+// A write in one transaction: refused when older than the slot's fence,
 // else applied, and an applied write records its fence (recordFence).
 // (Every write that is applied leaves the slot a record, so the None arm
 // below cannot happen.)
-fn handle(s: Sh, c: Call) -> (Sh, Res) {
-    let f = fence_of(c);
+fn fenced(s: Sh, f: Fence, applied: (Sh, Res)) -> (Sh, Res) {
     if !fresh(s, f) {
         (s, Refused)
     } else {
-        let (t, res) = handle_call(s, c);
-        if !FENCING || res == Refused || reads(c) {
+        let (t, res) = applied;
+        if !FENCING || res == Refused {
             (t, res)
         } else {
             match t.rec {
@@ -709,6 +682,57 @@ fn handle(s: Sh, c: Call) -> (Sh, Res) {
                 None => (t, res),
             }
         }
+    }
+}
+
+fn bounds() -> Bool {
+    MOVES >= 0 && WRITES >= 0 && FAULTS >= 0
+}
+
+// The rank of the newest fence of move `id` a shard has accepted, 0 for
+// none.
+fn seen(s: Sh, id: MoveId) -> Int {
+    match s.rec {
+        Some(r) => if r.fence.id == id { r.fence.n } else { 0 },
+        None => 0,
+    }
+}
+
+// Whether a shard is as the last call of a move leaves it.
+fn done(s: Sh, c: Call) -> Bool {
+    match c {
+        Activate(_) => s.slot == Owned,
+        AbortExport(_) => s.slot == Owned,
+        Release(_) => s.slot == Released,
+        AbortImport(_) => (s.slot == Unheld || s.slot == Released) && s.val == None,
+        _ => false,
+    }
+}
+
+// What the frozen pass reads (export_delta).
+fn delta_page(s: Sh) -> Page {
+    if !s.dirty {
+        Empty
+    } else {
+        match s.val {
+            Some(v) => Put(v),
+            None => Del,
+        }
+    }
+}
+
+fn fence_of(c: Call) -> Fence {
+    match c {
+        BeginImport(f) => f,
+        BeginTracking(f) => f,
+        ExportPage(f) => f,
+        ImportPage(f, _) => f,
+        BeginExport(f) => f,
+        ExportDelta(f) => f,
+        Activate(f) => f,
+        Release(f) => f,
+        AbortImport(f) => f,
+        AbortExport(f) => f,
     }
 }
 
@@ -917,7 +941,7 @@ impl State {
     action crash(self) -> State {
         require self.faults < FAULTS;
         require self.run != None;
-        require LATE || self.net.len() == 0;
+        require LATE || self.net == {};
         Self {
             ..self,
             run: None,
@@ -925,63 +949,144 @@ impl State {
         }
     }
 
-    // A call reaches its shard, which applies it in one transaction. Its
-    // answer reaches the step that is waiting for it, or is lost.
-    action deliver(self) -> State {
-        let c = one_of(self.net);
-        require self.down != Some(c.msg.to);
-        let (s2, res) = handle(self.sh[c.msg.to], c.msg.call);
-        let t = Self {
+    // A call reaches its shard, which applied it in one transaction
+    // (`done`).
+    fn landed(self, c: Sent, s: Sh) -> State {
+        Self {
             ..self,
-            sh: self.sh.update(c.msg.to, s2),
+            sh: self.sh.update(c.msg.to, s),
             net: self.net - {c},
-        };
+        }
+    }
+
+    // What becomes of the answer of a call that lands.
+    action deliver(self, c: Sent, answer: Answer, done: (Sh, Res)) -> State {
+        require self.down != Some(c.msg.to);
+        let (s2, res) = done;
+        let t = self.landed(c, s2);
         let waiting = match (self.run, self.mv) {
             (Some(r), Some(m)) => {
                 r.k < calls(r) && call_of(m, r) == c.msg && c.epoch == self.faults
             },
             _ => false,
         };
-        let answered = match self.run {
-            Some(r) => if !waiting {
+        match answer {
+            Unawaited => {
+                require !waiting;
                 t
-            } else {
-                match res {
-                    Refused => Self {
-                        ..t,
-                        run: None,
-                    },
-                    Done => Self {
-                        ..t,
-                        run:
-                            Some(Run {
+            },
+            Lost => {
+                require waiting && self.faults < FAULTS;
+                Self {
+                    ..t,
+                    faults: self.faults + 1,
+                }
+            },
+            Heard => {
+                require waiting;
+                require let Some(r) = self.run;
+                Self {
+                    ..t,
+                    run:
+                        match res {
+                            Refused => None,
+                            Done => Some(Run {
                                 ..r,
                                 k: r.k + 1,
                             }),
-                    },
-                    Paged(p) => Self {
-                        ..t,
-                        run:
-                            Some(Run {
+                            Paged(p) => Some(Run {
                                 ..r,
                                 k: r.k + 1,
                                 page: Some(p),
                             }),
-                    },
+                        },
                 }
             },
-            None => t,
-        };
-        if waiting && self.faults < FAULTS {
-            any {
-                answered,
-                Self {
-                    ..t,
-                    faults: self.faults + 1,
-                },
-            }
-        } else {
-            answered
+        }
+    }
+
+    action deliver_begin_import(self, answer: Answer) -> State {
+        let c = one_of(self.net);
+        require let BeginImport(f) = c.msg.call;
+        let s = self.sh[c.msg.to];
+        self.deliver(c, answer, fenced(s, f, begin_import(s, f)))
+    }
+
+    action deliver_begin_tracking(self, answer: Answer) -> State {
+        let c = one_of(self.net);
+        require let BeginTracking(f) = c.msg.call;
+        let s = self.sh[c.msg.to];
+        self.deliver(c, answer, fenced(s, f, begin_tracking(s, f)))
+    }
+
+    action deliver_export_page(self, answer: Answer) -> State {
+        let c = one_of(self.net);
+        require let ExportPage(f) = c.msg.call;
+        let s = self.sh[c.msg.to];
+        self.deliver(c, answer, fenced_read(s, f, export_page(s, f)))
+    }
+
+    action deliver_import_page(self, answer: Answer) -> State {
+        let c = one_of(self.net);
+        require let ImportPage(f, p) = c.msg.call;
+        let s = self.sh[c.msg.to];
+        self.deliver(c, answer, fenced(s, f, import_page(s, f, p)))
+    }
+
+    action deliver_begin_export(self, answer: Answer) -> State {
+        let c = one_of(self.net);
+        require let BeginExport(f) = c.msg.call;
+        let s = self.sh[c.msg.to];
+        self.deliver(c, answer, fenced(s, f, begin_export(s, f)))
+    }
+
+    action deliver_export_delta(self, answer: Answer) -> State {
+        let c = one_of(self.net);
+        require let ExportDelta(f) = c.msg.call;
+        let s = self.sh[c.msg.to];
+        self.deliver(c, answer, fenced_read(s, f, export_delta(s, f)))
+    }
+
+    action deliver_activate(self, answer: Answer) -> State {
+        let c = one_of(self.net);
+        require let Activate(f) = c.msg.call;
+        let s = self.sh[c.msg.to];
+        self.deliver(c, answer, fenced(s, f, activate(s, f)))
+    }
+
+    action deliver_release(self, answer: Answer) -> State {
+        let c = one_of(self.net);
+        require let Release(f) = c.msg.call;
+        let s = self.sh[c.msg.to];
+        self.deliver(c, answer, fenced(s, f, release(s, f)))
+    }
+
+    action deliver_abort_import(self, answer: Answer) -> State {
+        let c = one_of(self.net);
+        require let AbortImport(f) = c.msg.call;
+        let s = self.sh[c.msg.to];
+        self.deliver(c, answer, fenced(s, f, abort_import(s, f)))
+    }
+
+    action deliver_abort_export(self, answer: Answer) -> State {
+        let c = one_of(self.net);
+        require let AbortExport(f) = c.msg.call;
+        let s = self.sh[c.msg.to];
+        self.deliver(c, answer, fenced(s, f, abort_export(s, f)))
+    }
+
+    action deliver_any(self, answer: Answer) -> State {
+        any {
+            self.deliver_begin_import(answer),
+            self.deliver_begin_tracking(answer),
+            self.deliver_export_page(answer),
+            self.deliver_import_page(answer),
+            self.deliver_begin_export(answer),
+            self.deliver_export_delta(answer),
+            self.deliver_activate(answer),
+            self.deliver_release(answer),
+            self.deliver_abort_import(answer),
+            self.deliver_abort_export(answer),
         }
     }
 
@@ -1023,7 +1128,7 @@ impl State {
         require c.msg.to == d && c.epoch == self.faults;
         let mv = match self.mv {
             Some(m) => Some(
-                if GIVE_UP && m.st == Aborting && is_abort_import(c.msg.call) {
+                if GIVE_UP && m.st == Aborting && m.to == d && is_abort_import(c.msg.call) {
                     Move {
                         ..m,
                         skip: true,
@@ -1043,7 +1148,15 @@ impl State {
     }
 
     action step(self) -> State {
-        any { self.time_out(), self.start(), self.send(), self.finish(), self.deliver(), }
+        any {
+            self.time_out(),
+            self.start(),
+            self.send(),
+            self.finish(),
+            self.deliver_any(Heard),
+            self.deliver_any(Lost),
+            self.deliver_any(Unawaited),
+        }
     }
 
     action next(self) -> State {
@@ -1106,6 +1219,315 @@ impl State {
                     (s.slot == Unheld || s.slot == Released) && s.val == None
                 }
             }
+        }
+    }
+
+    // ---- Why they hold ------------------------------------------------------
+    //
+    // Facts true of every state that together say why the invariants above
+    // hold. `fixed` searches them too. They are meant to carry a proof by
+    // induction, but there is none yet: spock's solver runs out of time on
+    // a few of the calls' deliveries.
+
+    // Every move so far, and what it left on the shards and in flight, is
+    // numbered up to the last one planned; a shard's record is its last
+    // move's.
+    fn numbers_known(self) -> Bool {
+        0 <= self.planned
+        && 0 <= self.writes
+        && 0 <= self.faults
+        && match self.mv {
+            Some(m) => m.id == self.planned && 1 <= m.id,
+            None => self.run == None,
+        }
+    }
+
+    fn records_known(self) -> Bool {
+        all x: Shard {
+            match self.sh[x].rec {
+                None => true,
+                Some(r) => 1 <= r.id
+                && r.id <= self.planned
+                && r.fence.id == r.id
+                && 1 <= r.fence.n
+                && r.fence.n <= 7
+                && (
+                    r.tracking
+                    ==> r.role == Source
+                    && match self.mv {
+                        Some(m) => m.id == r.id && m.from == x,
+                        None => false,
+                    }
+                ),
+            }
+        }
+    }
+
+    // Only the target of a move is ever gone, and never the owner.
+    fn owner_is_up(self) -> Bool {
+        self.down != Some(self.owner)
+    }
+
+    // What a shard with no part in a move holds of the slot.
+    fn apart(self, x: Shard) -> Bool {
+        let s = self.sh[x];
+        if self.down == Some(x) {
+            s.slot != Owned && s.slot != Exporting
+        } else {
+            (s.slot == Unheld || s.slot == Released) && s.val == None
+        }
+    }
+
+    fn others_apart(self) -> Bool {
+        all x: Shard {
+            match self.mv {
+                Some(m) => x != m.from && x != m.to,
+                None => x != self.owner,
+            }
+            ==> self.apart(x)
+        }
+    }
+
+    fn owner_at_rest(self) -> Bool {
+        self.mv == None
+        ==> self.sh[self.owner].slot == Owned && self.sh[self.owner].val == self.last
+    }
+
+    // The source of the move in progress.
+    fn source_in_step(self) -> Bool {
+        match self.mv {
+            None => true,
+            Some(m) => {
+                let s = self.sh[m.from];
+                let n = seen(s, m.id);
+                m.from != m.to
+                && self.owner == (
+                    if m.st == Committed || m.st == Activated {
+                        m.to
+                    } else {
+                        m.from
+                    }
+                )
+                && match m.st {
+                    Pending => s.slot == Owned
+                    && s.val == self.last
+                    && (n == 0 || (n == 1 && tracking_source(s))),
+                    Live => s.slot == Owned && s.val == self.last && n == 1 && tracking_source(s),
+                    Freezing => s.val == self.last
+                    && tracking_source(s)
+                    && ((s.slot == Owned && n == 1) || (s.slot == Exporting && n == 3)),
+                    Frozen => s.slot == Exporting
+                    && s.val == self.last
+                    && n == 3
+                    && tracking_source(s),
+                    Committed => s.slot == Exporting && n == 3 && tracking_source(s),
+                    Activated => (s.slot == Exporting && n == 3 && tracking_source(s))
+                    || (s.slot == Released && s.val == None && n == 6 && !tracking_source(s)),
+                    Aborting => (s.slot == Owned || s.slot == Exporting)
+                    && s.val == self.last
+                    && (
+                        n == 0 || n == 1 || n == 3
+                        || (n == 7 && s.slot == Owned && !tracking_source(s))
+                    ),
+                }
+            },
+        }
+    }
+
+    // Its target.
+    fn target_in_step(self) -> Bool {
+        match self.mv {
+            None => true,
+            Some(m) => {
+                let s = self.sh[m.to];
+                let n = seen(s, m.id);
+                let clear = (s.slot == Unheld || s.slot == Released) && s.val == None;
+                match m.st {
+                    Pending => (n == 0 && clear)
+                    || (n == 1 && s.slot == Importing && s.val == None),
+                    Live => s.slot == Importing && (n == 1 || n == 2),
+                    Freezing => s.slot == Importing && (n == 1 || n == 2),
+                    Frozen => s.slot == Importing
+                    && (n == 1 || n == 2 || (n == 4 && s.val == self.last)),
+                    Committed => s.val == self.last
+                    && (
+                        (s.slot == Importing && n == 4 && self.sh[m.from].val == self.last)
+                        || (s.slot == Owned && n == 5)
+                    ),
+                    Activated => s.val == self.last && s.slot == Owned && n == 5,
+                    Aborting => s.slot != Owned
+                    && s.slot != Exporting
+                    && (n == 0 || n == 7 ==> clear)
+                    && (n == 0 || n == 1 || n == 2 || n == 4 || n == 7),
+                }
+            },
+        }
+    }
+
+    // A row the source has not marked dirty is as the live pass copied it.
+    fn clean_is_copied(self) -> Bool {
+        match self.mv {
+            None => true,
+            Some(m) => {
+                let s = self.sh[m.from];
+                let t = self.sh[m.to];
+                match m.st {
+                    Live => s.dirty || t.val == None || t.val == s.val,
+                    Freezing => s.dirty || t.val == s.val,
+                    Frozen => s.dirty || t.val == s.val,
+                    _ => true,
+                }
+            },
+        }
+    }
+
+    // What the answers a step has had say of the shards.
+    fn answers_true(self) -> Bool {
+        match (self.run, self.mv) {
+            (Some(r), Some(m)) => {
+                let s = self.sh[m.from];
+                let t = self.sh[m.to];
+                0 <= r.k
+                && r.k <= calls(r)
+                && (r.st == m.st || (m.st == Aborting && uncommitted(r.st)))
+                && (
+                    r.st == m.st
+                    ==> r.skip == m.skip
+                    && match m.st {
+                        Pending => (r.k >= 1 ==> seen(t, m.id) == 1)
+                        && (r.k == 2 ==> seen(s, m.id) == 1),
+                        Live => (
+                            r.k >= 1
+                            ==> match r.page {
+                                Some(p) => s.dirty || p == row_page(s),
+                                None => false,
+                            }
+                        )
+                        && (r.k == 2 ==> s.dirty || t.val == s.val),
+                        Freezing => r.k == 1 ==> s.slot == Exporting,
+                        Frozen => (r.k >= 1 ==> r.page == Some(delta_page(s)))
+                        && (r.k == 2 ==> seen(t, m.id) == 4 && self.down != Some(m.to)),
+                        Committed => r.k == 1 ==> t.slot == Owned,
+                        Activated => r.k == 1 ==> s.slot == Released,
+                        Aborting => if m.skip {
+                            r.k == 1 ==> seen(s, m.id) == 7
+                        } else {
+                            (r.k >= 1 ==> seen(t, m.id) == 7) && (r.k == 2 ==> seen(s, m.id) == 7)
+                        },
+                    }
+                )
+            },
+            _ => true,
+        }
+    }
+
+    fn skipped_is_down(self) -> Bool {
+        match self.mv {
+            Some(m) => m.skip ==> m.st == Aborting && self.down == Some(m.to),
+            None => true,
+        }
+    }
+
+    // A call of the move in progress is one its steps so far may have sent.
+    fn sent_by(self, m: Move, to: Shard, c: Call) -> Bool {
+        let n = fence_of(c).n;
+        (if m.st == Aborting { n <= 4 || n == 7 } else { n <= rank(m.st) })
+        && match c {
+            BeginImport(_) => to == m.to && n == 1,
+            BeginTracking(_) => to == m.from && n == 1,
+            ExportPage(_) => to == m.from && n == 2,
+            ImportPage(_, _) => to == m.to && (n == 2 || n == 4),
+            BeginExport(_) => to == m.from && n == 3,
+            ExportDelta(_) => to == m.from && n == 4,
+            Activate(_) => to == m.to && n == 5,
+            Release(_) => to == m.from && n == 6,
+            AbortImport(_) => to == m.to && n == 7,
+            AbortExport(_) => to == m.from && n == 7,
+        }
+    }
+
+    // Whether a call is one of the move in progress.
+    fn current(self, c: Call) -> Bool {
+        match self.mv {
+            Some(m) => fence_of(c).id == m.id,
+            None => false,
+        }
+    }
+
+    fn calls_numbered(self) -> Bool {
+        all c in self.net {
+            let f = fence_of(c.msg.call);
+            1 <= f.id && f.id <= self.planned && 1 <= f.n && f.n <= 7
+        }
+    }
+
+    // A call of a move that is over changes nothing: its shard is gone, has
+    // seen a newer fence, or (a repeat) has already done what it asks.
+    fn old_moves_seen(self) -> Bool {
+        all c in self.net {
+            self.current(c.msg.call)
+            || self.down == Some(c.msg.to)
+            || match self.sh[c.msg.to].rec {
+                None => false,
+                Some(r) => fence_of(c.msg.call).id <= r.fence.id,
+            }
+        }
+    }
+
+    fn old_ranks_seen(self) -> Bool {
+        all c in self.net {
+            self.current(c.msg.call)
+            || self.down == Some(c.msg.to)
+            || match self.sh[c.msg.to].rec {
+                None => true,
+                Some(r) => r.fence.id != fence_of(c.msg.call).id
+                || fence_of(c.msg.call).n <= r.fence.n,
+            }
+        }
+    }
+
+    fn old_repeats_done(self) -> Bool {
+        all c in self.net {
+            self.current(c.msg.call)
+            || self.down == Some(c.msg.to)
+            || match self.sh[c.msg.to].rec {
+                None => true,
+                Some(r) => r.fence != fence_of(c.msg.call) || done(self.sh[c.msg.to], c.msg.call),
+            }
+        }
+    }
+
+    fn calls_of_the_move(self) -> Bool {
+        match self.mv {
+            Some(m) => all c in self.net {
+                fence_of(c.msg.call).id == m.id ==> self.sent_by(m, c.msg.to, c.msg.call)
+            },
+            None => true,
+        }
+    }
+
+    // A page in flight is the source's row, or that row has changed since
+    // and is dirty; one of the frozen pass is the row as it stays.
+    fn pages_true(self) -> Bool {
+        match self.mv {
+            Some(m) => {
+                let s = self.sh[m.from];
+                all c in self.net {
+                    match c.msg.call {
+                        ImportPage(f, p) => f.id == m.id
+                        ==> (
+                            f.n == 2 && (m.st == Live || m.st == Freezing || m.st == Frozen)
+                            ==> s.dirty || p == row_page(s)
+                        )
+                        && (
+                            f.n == 4 && (m.st == Frozen || m.st == Committed)
+                            ==> p == delta_page(s)
+                        ),
+                        _ => true,
+                    }
+                }
+            },
+            None => true,
         }
     }
 
@@ -1173,6 +1595,23 @@ model fixed {
         State::one_owner,
         State::writes_at_owner,
         State::settled,
+        // Why they hold, step by step.
+        State::numbers_known,
+        State::records_known,
+        State::owner_is_up,
+        State::others_apart,
+        State::owner_at_rest,
+        State::source_in_step,
+        State::target_in_step,
+        State::clean_is_copied,
+        State::answers_true,
+        State::skipped_is_down,
+        State::calls_numbered,
+        State::old_moves_seen,
+        State::old_ranks_seen,
+        State::old_repeats_done,
+        State::calls_of_the_move,
+        State::pages_true,
     ];
     deadlock = false;
 }
@@ -1228,6 +1667,14 @@ model no_freeze {
 model abort_source_first {
     ..fixed;
     const ABORT_TARGET_FIRST = false;
+    // Without the facts of `fixed`: they describe the abort as the code
+    // orders it.
+    invariants = [
+        State::no_write_lost,
+        State::one_owner,
+        State::writes_at_owner,
+        State::settled,
+    ];
 }
 
 // The code before the fences: a call of a lost step may arrive late, but
@@ -1258,6 +1705,14 @@ model target_down {
     const LATE = false;
     const GIVE_UP = false;
     const FENCING = false;
+    // Without the facts of `fixed`: they describe the abort as the code
+    // orders it.
+    invariants = [
+        State::no_write_lost,
+        State::one_owner,
+        State::writes_at_owner,
+        State::settled,
+    ];
     properties = [State::aborted_slot_serves];
     expect = property(State::aborted_slot_serves);
 }

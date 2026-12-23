@@ -32,26 +32,28 @@
 // are in one log, in commit order; other slots are independent), batches and their limits
 // (a send of every pending record at once; smaller sends are several such steps), backoff
 // timing (a refused send changes nothing but `failing`), large values (a reference the consumer
-// reads), expiry, which messages a prefix selects, and the consumer's own crashes (it records
+// reads), expiry, how many records CAP is (the cap may skip any backlog of at least one: the more
+// it may skip, the more it must not lose), the order of the records in the log (a send takes all
+// of them), which messages a prefix selects, and the consumer's own crashes (it records
 // what it applied with the version, atomically).
 
 type Key =
     | K1
     | K2
 
-// A record of the shard's log: a version of a key, and whether a slot move imported it.
-type Rec =
-    | Ver(Key, Int, Bool)
-
-// A message of the queue.
-type Msg =
-    | Change(Key, Int)
-    | Gap
-    | Superseded(Int)
-
-// Versions committed at most, and the records kept for a refusing queue.
+// Versions committed at most.
 const MAX_SEQ: Int;
-const CAP: Int;
+
+type Version = 0..=MAX_SEQ;
+
+// Messages: changes, each a version of a key; whether a `gap` is among them; and whether a
+// `superseded` is (there is one promotion: its maxSeq is the state's `undone`).
+struct Msgs {
+    changes: Set<(Key, Version)>,
+    gap: Bool,
+    superseded: Bool,
+}
+
 // The code as it is: the cursor moves after the send succeeded; a skipped backlog logs a gap;
 // imports are passed over; a promotion logs `superseded` with the slot's last sequence; the
 // consumer applies a change only above what it has seen and the floor.
@@ -63,31 +65,60 @@ const FLOOR: Bool;
 const SEQ_CHECK: Bool;
 
 struct State {
-    seq: 0..=MAX_SEQ,
-    data: Map<Key, Int>,
-    log: Seq<Rec>,
-    // Records pushed: an index into the log.
-    cursor: Int,
-    // A send that succeeded, the cursor not moved yet: the log's length then, and the markers
-    // it carried.
-    sent_to: Option<Int>,
-    sent_marks: Set<Msg>,
-    // Markers waiting to be sent.
-    marks: Set<Msg>,
+    seq: Version,
+    data: Map<Key, Version>,
+    // The log's records above the cursor: the versions this shard committed, and those a slot
+    // move imported.
+    waiting: Set<(Key, Version)>,
+    imports: Set<(Key, Version)>,
+    // Markers waiting to be sent (no changes).
+    marks: Msgs,
+    // A send that succeeded, the cursor not moved yet: what it carried.
+    sending: Bool,
+    sent: Msgs,
     failing: Bool,
     imported: Bool,
-    // A backup's restore point, and whether the promotion was done.
-    restore_point: Option<Map<Key, Int>>,
+    // A backup's restore point, and whether the promotion was done, and at which sequence.
+    restore_point: Option<Map<Key, Version>>,
     promoted: Bool,
+    undone: Version,
     // On the queue: not delivered yet, and delivered (and deliverable again).
-    queued: Set<Msg>,
-    delivered: Set<Msg>,
+    queued: Msgs,
+    delivered: Msgs,
     // The consumer.
-    held: Map<Key, Int>,
-    high: Map<Key, Int>,
-    floor: Int,
+    held: Map<Key, Version>,
+    high: Map<Key, Version>,
+    floor: Version,
     // Ghost: a version sent by a shard that only imported it.
     pushed_import: Bool,
+}
+
+fn no_msgs() -> Msgs {
+    Msgs { changes: {}, gap: false, superseded: false }
+}
+
+fn both(a: Msgs, b: Msgs) -> Msgs {
+    Msgs {
+        changes: a.changes | b.changes,
+        gap: a.gap || b.gap,
+        superseded: a.superseded || b.superseded,
+    }
+}
+
+fn less(a: Msgs, b: Msgs) -> Msgs {
+    Msgs {
+        changes: a.changes - b.changes,
+        gap: a.gap && !b.gap,
+        superseded: a.superseded && !b.superseded,
+    }
+}
+
+fn newer(a: Version, b: Version) -> Version {
+    if a > b { a } else { b }
+}
+
+fn bounds() -> Bool {
+    MAX_SEQ >= 0
 }
 
 impl State {
@@ -95,17 +126,18 @@ impl State {
         State {
             seq: 0,
             data: {k -> 0 for k: Key},
-            log: [],
-            cursor: 0,
-            sent_to: None,
-            sent_marks: {},
-            marks: {},
+            waiting: {},
+            imports: {},
+            marks: no_msgs(),
+            sending: false,
+            sent: no_msgs(),
             failing: false,
             imported: false,
             restore_point: None,
             promoted: false,
-            queued: {},
-            delivered: {},
+            undone: 0,
+            queued: no_msgs(),
+            delivered: no_msgs(),
             held: {k -> 0 for k: Key},
             high: {k -> 0 for k: Key},
             floor: 0,
@@ -123,7 +155,7 @@ impl State {
             ..self,
             seq: s,
             data: self.data.update(k, s),
-            log: self.log.push(Ver(k, s, false)),
+            waiting: self.waiting | {(k, s)},
         }
     }
 
@@ -133,7 +165,7 @@ impl State {
         Self {
             ..self,
             imported: true,
-            log: self.log.push(Ver(k, self.data[k], true)),
+            imports: {(k, self.data[k])},
         }
     }
 
@@ -150,18 +182,17 @@ impl State {
     // reused (the counter goes on); the source logs `superseded` with its last sequence.
     action promote(self) -> State {
         require !self.promoted;
-        match self.restore_point {
-            None => {
-                require false;
-                self
-            },
-            Some(r) => Self {
-                ..self,
-                promoted: true,
-                data: r,
-                marks:
-                    if MARK_PROMOTION { self.marks | {Superseded(self.seq)} } else { self.marks },
-            },
+        require let Some(r) = self.restore_point;
+        Self {
+            ..self,
+            promoted: true,
+            undone: self.seq,
+            data: r,
+            marks:
+                Msgs {
+                    ..self.marks,
+                    superseded: MARK_PROMOTION,
+                },
         }
     }
 
@@ -181,24 +212,17 @@ impl State {
         }
     }
 
-    // The messages of the records from `i` on.
-    fn messages(self, i: Int) -> Set<Msg> {
-        {
-            match self.log[j] {
-                Ver(k, s, _) => Change(k, s),
-            } for j in 0..self.log.len() if j >= i
-            && match self.log[j] {
-                Ver(_, _, imp) => !(imp && SKIP_IMPORTS),
-            }
-        }
+    // Records above the cursor, or markers.
+    fn unsent(self) -> Bool {
+        self.waiting != {} || self.imports != {} || self.marks != no_msgs()
     }
 
-    fn sends_import(self, i: Int) -> Bool {
-        exists j in 0..self.log.len() {
-            j >= i
-            && match self.log[j] {
-                Ver(_, _, imp) => imp && !SKIP_IMPORTS,
-            }
+    // The cursor past every record.
+    fn skipped(self) -> State {
+        Self {
+            ..self,
+            waiting: {},
+            imports: {},
         }
     }
 
@@ -206,132 +230,127 @@ impl State {
     // (commit); refused, nothing changes. With the cursor moved first, a refused send loses
     // the records.
     action send(self) -> State {
-        require self.sent_to == None && (self.cursor < self.log.len() || self.marks != {});
+        require !self.sending && self.unsent();
         if self.failing {
-            if CURSOR_AFTER_SEND {
-                require false;
-                self
-            } else {
-                Self {
-                    ..self,
-                    cursor: self.log.len(),
-                }
-            }
+            require !CURSOR_AFTER_SEND;
+            self.skipped()
         } else {
+            let msgs = Msgs {
+                ..self.marks,
+                changes: if SKIP_IMPORTS { self.waiting } else { self.waiting | self.imports },
+            };
             let sent = Self {
-                ..self,
-                queued: self.queued | self.messages(self.cursor) | self.marks,
-                pushed_import: self.pushed_import || self.sends_import(self.cursor),
+                ..self.skipped(),
+                queued: both(self.queued, msgs),
+                pushed_import: self.pushed_import || (!SKIP_IMPORTS && self.imports != {}),
             };
             if CURSOR_AFTER_SEND {
                 Self {
                     ..sent,
-                    sent_to: Some(self.log.len()),
-                    sent_marks: self.marks,
+                    sending: true,
+                    sent: msgs,
                 }
             } else {
                 Self {
                     ..sent,
-                    cursor: self.log.len(),
-                    marks: {},
+                    marks: no_msgs(),
                 }
             }
         }
     }
 
     action commit(self) -> State {
-        match self.sent_to {
-            None => {
-                require false;
-                self
-            },
-            Some(n) => Self {
-                ..self,
-                cursor: n,
-                sent_to: None,
-                marks: {m for m in self.marks if !(m in self.sent_marks)},
-                sent_marks: {},
-            },
+        require self.sending;
+        Self {
+            ..self,
+            sending: false,
+            sent: no_msgs(),
+            marks: less(self.marks, self.sent),
         }
     }
 
-    // The instance dies between the send and the cursor's step: sent again later.
+    // The instance dies between the send and the cursor's step: sent again later. (An import
+    // that was among the records is passed over again, which changes nothing.)
     action crash(self) -> State {
-        require self.sent_to != None;
+        require self.sending;
         Self {
             ..self,
-            sent_to: None,
-            sent_marks: {},
+            sending: false,
+            sent: no_msgs(),
+            waiting: self.waiting | self.sent.changes,
         }
     }
 
     // capPushBacklog, only while sends are refused: skip to the end, and log a gap.
     action cap(self) -> State {
-        require self.failing && self.sent_to == None;
-        require self.log.len() - self.cursor > CAP;
+        require self.failing && !self.sending;
+        require self.waiting != {} || self.imports != {};
         Self {
-            ..self,
-            cursor: self.log.len(),
-            marks: if GAP_ON_CAP { self.marks | {Gap} } else { self.marks },
+            ..self.skipped(),
+            marks:
+                Msgs {
+                    ..self.marks,
+                    gap: self.marks.gap || GAP_ON_CAP,
+                },
         }
     }
 
     // ---- The queue and the consumer -----------------------------------------
 
-    fn apply(self, m: Msg) -> State {
-        match m {
-            Change(k, s) => if !SEQ_CHECK || (s > self.high[k] && (!FLOOR || s > self.floor)) {
-                Self {
-                    ..self,
-                    held: self.held.update(k, s),
-                    high: self.high.update(k, if s > self.high[k] { s } else { self.high[k] }),
-                }
-            } else {
-                self
-            },
-            // Every key read now, the newer taken.
-            Gap => Self {
-                ..self,
-                held:
-                    {
-                        k -> if self.data[k] > self.held[k] {
-                            self.data[k]
-                        } else {
-                            self.held[k]
-                        } for k: Key
-                    },
-                high:
-                    {
-                        k -> if self.data[k] > self.high[k] {
-                            self.data[k]
-                        } else {
-                            self.high[k]
-                        } for k: Key
-                    },
-            },
-            // Every key replaced by what it reads now; the floor raised.
-            Superseded(m) => Self {
-                ..self,
-                held: self.data,
-                floor: if FLOOR && m > self.floor { m } else { self.floor },
-            },
+    // A message delivered for the first time, or again.
+    fn took(self, m: Msgs) -> State {
+        Self {
+            ..self,
+            queued: less(self.queued, m),
+            delivered: both(self.delivered, m),
         }
     }
 
-    // A message delivered for the first time, or again.
-    action deliver(self, m: Msg) -> State {
-        require m in self.queued || m in self.delivered;
+    action deliver_change(self, k: Key, s: Version) -> State {
+        require (k, s) in self.queued.changes || (k, s) in self.delivered.changes;
+        let t = self.took(Msgs {
+            ..no_msgs(),
+            changes: {(k, s)},
+        });
+        if !SEQ_CHECK || (s > self.high[k] && (!FLOOR || s > self.floor)) {
+            Self {
+                ..t,
+                held: self.held.update(k, s),
+                high: self.high.update(k, newer(s, self.high[k])),
+            }
+        } else {
+            t
+        }
+    }
+
+    // Every key read now, the newer taken.
+    action deliver_gap(self) -> State {
+        require self.queued.gap || self.delivered.gap;
         Self {
-            ..self.apply(m),
-            queued: {x for x in self.queued if x != m},
-            delivered: self.delivered | {m},
+            ..self.took(Msgs {
+                ..no_msgs(),
+                gap: true,
+            }),
+            held: {k -> newer(self.data[k], self.held[k]) for k: Key},
+            high: {k -> newer(self.data[k], self.high[k]) for k: Key},
+        }
+    }
+
+    // Every key replaced by what it reads now; the floor raised.
+    action deliver_superseded(self) -> State {
+        require self.queued.superseded || self.delivered.superseded;
+        Self {
+            ..self.took(Msgs {
+                ..no_msgs(),
+                superseded: true,
+            }),
+            held: self.data,
+            floor: if FLOOR { newer(self.undone, self.floor) } else { self.floor },
         }
     }
 
     action next(self) -> State {
         any {
-            self.import(K1),
-            self.import(K2),
             self.snapshot(),
             self.promote(),
             self.queue_fails(),
@@ -340,22 +359,101 @@ impl State {
             self.commit(),
             self.crash(),
             self.cap(),
-            any k: Key {
-                self.write(k)
-            },
-            any m in self.queued | self.delivered {
-                self.deliver(m)
+            self.deliver_gap(),
+            self.deliver_superseded(),
+            any k: Key { self.write(k), self.import(k) },
+            any k: Key,
+            s: Version {
+                self.deliver_change(k, s)
             },
         }
     }
 
     // ---- What must hold -----------------------------------------------------
 
-    fn converged(self) -> Bool {
-        !(
-            self.cursor == self.log.len() && self.sent_to == None && self.marks == {}
-            && self.queued == {}
+    // The markers still to come: those a send under way took are on the queue, or delivered.
+    fn coming(self) -> Msgs {
+        both(self.queued, less(self.marks, self.sent))
+    }
+
+    // Whether a change is not newer than the shard's data, or undone by the promotion.
+    fn known(self, k: Key, s: Version) -> Bool {
+        s <= self.seq && (s <= self.data[k] || (self.promoted && s <= self.undone))
+    }
+
+    // Whether the key's version is still to come: its change, or a gap.
+    fn owed(self, k: Key) -> Bool {
+        self.coming().gap
+        || (k, self.data[k]) in self.queued.changes
+        || (k, self.data[k]) in self.waiting
+    }
+
+    // What makes the two below inductive (for `proved`): but for a promotion's marker still to
+    // come, each key the consumer lacks has its change, or a gap, still to come, and that change
+    // will be taken.
+    fn what_is_missing_is_coming(self) -> Bool {
+        !self.pushed_import
+        && (!self.sending ==> self.sent == no_msgs())
+        && self.marks.changes == {}
+        && 0 <= self.floor
+        && self.undone <= self.seq
+        && (!self.promoted ==> self.undone == 0)
+        && self.floor <= self.undone
+        && (
+            all k: Key {
+                0 <= self.data[k]
+                && 0 <= self.held[k]
+                && 0 <= self.high[k]
+                && self.data[k] <= self.seq
+                && self.held[k] <= self.seq
+                && self.high[k] <= self.seq
+            }
         )
+        && (
+            match self.restore_point {
+                None => true,
+                Some(r) => all k: Key {
+                    0 <= r[k] && r[k] <= self.seq
+                },
+            }
+        )
+        && (
+            all k: Key,
+            s: Version {
+                (
+                    k,
+                    s,
+                ) in self.waiting | self.sent.changes | self.queued.changes | self.delivered.changes
+                ==> self.known(k, s)
+            }
+        )
+        && (
+            self.promoted
+            || !(
+                self.marks.superseded || self.sent.superseded || self.queued.superseded
+                || self.delivered.superseded
+            )
+        )
+        && (self.promoted ==> self.coming().superseded || self.floor == self.undone)
+        && (
+            all k: Key {
+                self.data[k] <= self.undone || self.high[k] >= self.data[k] || self.owed(k)
+            }
+        )
+        && all k: Key {
+            self.coming().superseded
+            || self.held[k] == self.data[k]
+            || (
+                self.held[k] < self.data[k]
+                && self.high[k] < self.data[k]
+                && self.floor < self.data[k]
+                && self.owed(k)
+            )
+        }
+    }
+
+    fn converged(self) -> Bool {
+        !(!self.unsent() && !self.sending && self.queued == no_msgs())
         || all k: Key {
             self.held[k] == self.data[k]
         }
@@ -368,7 +466,6 @@ impl State {
 
 model fixed {
     const MAX_SEQ = 2;
-    const CAP = 1;
     const CURSOR_AFTER_SEND = true;
     const GAP_ON_CAP = true;
     const SKIP_IMPORTS = true;

@@ -152,6 +152,14 @@ struct Rec {
     lost: Set<Account>,
 }
 
+impl Rec {
+    // Whether an account's leg (`cp`, `amount`) is one of the transfer's.
+    fn leg(self, x: Account, cp: Account, amount: Int) -> Bool {
+        (x == self.from && cp == self.to && amount == -1)
+        || (x == self.to && cp == self.from && amount == 1)
+    }
+}
+
 // One account's side of an attempt.
 struct Leg {
     account: Account,
@@ -281,6 +289,10 @@ fn sum(accounts: Set<Account>, m: Map<Account, Balance>) -> Int {
         };
         m[x] + sum(accounts - {x}, m)
     }
+}
+
+fn bounds() -> Bool {
+    MAX_ATTEMPT >= 0
 }
 
 impl State {
@@ -769,55 +781,74 @@ impl State {
         }
     }
 
-    // A message arrives at its shard.
-    fn handle(self, m: Msg) -> State {
-        match m {
-            Prepare(l) => self.prepare_leg(l),
-            Commit(l) => match self.commit_leg(l, l.attempt) {
-                Some(t) => t.reply(Acked(l, true, false)),
-                // transfer_not_prepared: after a rewind the coordinator
-                // records the leg as lost and finishes (finish in
-                // transfers.ts). Unreachable otherwise.
-                // With TOMBSTONES, a leg neither held nor applied leaves
-                // its tombstone (commitTransfer in data-rpcs.ts).
-                None => if self.rewound {
-                    let x = l.account;
-                    let none = self.hold[x] == None && self.entry[x] == None;
-                    let t = if TOMBSTONES && none && l.attempt > self.tomb[x] {
-                        Self {
-                            ..self,
-                            tomb: self.tomb.update(x, l.attempt),
-                        }
-                    } else {
-                        self
-                    };
-                    t.reply(Acked(l, true, true))
+    // A commit arrives at its shard, and is answered.
+    fn handle_commit(self, l: Leg) -> State {
+        match self.commit_leg(l, l.attempt) {
+            Some(t) => t.reply(Acked(l, true, false)),
+            // transfer_not_prepared: after a rewind the coordinator
+            // records the leg as lost and finishes (finish in
+            // transfers.ts). Unreachable otherwise.
+            // With TOMBSTONES, a leg neither held nor applied leaves
+            // its tombstone (commitTransfer in data-rpcs.ts).
+            None => if self.rewound {
+                let x = l.account;
+                let none = self.hold[x] == None && self.entry[x] == None;
+                let t = if TOMBSTONES && none && l.attempt > self.tomb[x] {
+                    Self {
+                        ..self,
+                        tomb: self.tomb.update(x, l.attempt),
+                    }
                 } else {
                     self
-                },
+                };
+                t.reply(Acked(l, true, true))
+            } else {
+                self
             },
-            Abort(l) => self.abort_leg(l, false).reply(Acked(l, false, false)),
+        }
+    }
+
+    fn without(self, m: Msg) -> State {
+        Self {
+            ..self,
+            net: self.net - {m},
+        }
+    }
+
+    // The reply is lost: the coordinator, `s`, is as it was.
+    fn unheard(self, s: State) -> State {
+        Self {
+            ..self,
+            votes: s.votes,
+            acks: s.acks,
+            net: s.net,
         }
     }
 
     // A message arrives at its shard, and its reply arrives, or is lost
     // (the outcome is unknown to the sender).
-    action deliver(self) -> State {
+    action deliver_prepare(self, heard: Bool) -> State {
         let m = one_of(self.net);
-        let s = Self {
-            ..self,
-            net: self.net - {m},
-        };
-        let t = s.handle(m);
-        any {
-            t,
-            Self {
-                ..t,
-                votes: s.votes,
-                acks: s.acks,
-                net: s.net,
-            },
-        }
+        require let Prepare(l) = m;
+        let s = self.without(m);
+        let t = s.prepare_leg(l);
+        if heard { t } else { t.unheard(s) }
+    }
+
+    action deliver_commit(self, heard: Bool) -> State {
+        let m = one_of(self.net);
+        require let Commit(l) = m;
+        let s = self.without(m);
+        let t = s.handle_commit(l);
+        if heard { t } else { t.unheard(s) }
+    }
+
+    action deliver_abort(self, heard: Bool) -> State {
+        let m = one_of(self.net);
+        require let Abort(l) = m;
+        let s = self.without(m);
+        let t = s.abort_leg(l, false).reply(Acked(l, false, false));
+        if heard { t } else { t.unheard(s) }
     }
 
     // A message is lost.
@@ -841,37 +872,49 @@ impl State {
         }
     }
 
-    // resolveHold, second half: the answer applied in a fresh transaction.
-    action apply(self, x: Account) -> State {
-        require let Some(a) = self.asking[x];
-        let s = Self {
+    fn answered(self, x: Account) -> State {
+        Self {
             ..self,
             asking: self.asking.update(x, None),
-        };
-        let l = Leg { account: x, cp: a.hold.cp, amount: a.hold.amount, attempt: a.hold.attempt };
-        match a.decision {
-            Commit => {
-                // resolve answers a commit always about an attempt, so
-                // `spock lint` reports the `None` arm as never taken.
-                let by = match a.about {
-                    Some(n) => n,
-                    None => l.attempt
-                };
-                let lost = match self.rec {
-                    Some(r) => x in r.lost,
-                    None => false,
-                };
-                match s.commit_leg(l, by) {
-                    Some(t) => Self {
-                        ..t,
-                        lost_applied: t.lost_applied || lost,
-                    },
-                    None => s,
-                }
-            },
-            Abort => s.abort_leg(l, true),
-            Pending => s,
         }
+    }
+
+    // resolveHold, second half: the answer applied in a fresh transaction.
+    action apply_commit(self, x: Account) -> State {
+        require let Some(a) = self.asking[x];
+        require a.decision == Commit;
+        let l = Leg { account: x, cp: a.hold.cp, amount: a.hold.amount, attempt: a.hold.attempt };
+        // resolve answers a commit always about an attempt, so `spock lint`
+        // reports the `None` arm as never taken.
+        let by = match a.about {
+            Some(n) => n,
+            None => l.attempt
+        };
+        let lost = match self.rec {
+            Some(r) => x in r.lost,
+            None => false,
+        };
+        let s = self.answered(x);
+        match s.commit_leg(l, by) {
+            Some(t) => Self {
+                ..t,
+                lost_applied: t.lost_applied || lost,
+            },
+            None => s,
+        }
+    }
+
+    action apply_abort(self, x: Account) -> State {
+        require let Some(a) = self.asking[x];
+        require a.decision == Abort;
+        let l = Leg { account: x, cp: a.hold.cp, amount: a.hold.amount, attempt: a.hold.attempt };
+        self.answered(x).abort_leg(l, true)
+    }
+
+    action apply_pending(self, x: Account) -> State {
+        require let Some(a) = self.asking[x];
+        require a.decision == Pending;
+        self.answered(x)
     }
 
     action next(self) -> State {
@@ -882,10 +925,21 @@ impl State {
             self.give_up(),
             self.finish(),
             self.purge(),
-            self.deliver(),
+            any heard: Bool {
+                self.deliver_prepare(heard),
+                self.deliver_commit(heard),
+                self.deliver_abort(heard),
+            },
             self.lose(),
             self.crash(),
-            any x: Account { self.ask(x), self.apply(x), self.save(x), self.rewind(x) },
+            any x: Account {
+                self.ask(x),
+                self.apply_commit(x),
+                self.apply_abort(x),
+                self.apply_pending(x),
+                self.save(x),
+                self.rewind(x),
+            },
         }
     }
 
@@ -920,6 +974,32 @@ impl State {
         sum({x for x: Account}, self.balance) + self.in_flight() == TOTAL
     }
 
+    // The same, leg by leg (a sum is beyond the prover): an account's
+    // balance differs from its funds by its entry, and an entry has its
+    // match in the other account, or that leg is still held by the attempt
+    // that is committing.
+    fn no_leg_alone(self) -> Bool {
+        all x: Account {
+            match self.entry[x] {
+                None => self.balance[x] == FUNDS[x],
+                Some(e) => self.balance[x] == FUNDS[x] + e.amount
+                && (
+                    match self.entry[e.cp] {
+                        Some(f) => f.cp == x && f.amount == -e.amount,
+                        None => match (self.rec, self.hold[e.cp]) {
+                            (Some(r), Some(h)) => r.phase == Committing
+                            && r.attempt == e.by
+                            && h.attempt == e.by
+                            && h.cp == x
+                            && h.amount == -e.amount,
+                            _ => false,
+                        },
+                    }
+                ),
+            }
+        }
+    }
+
     // Held debits count as spent.
     fn never_overdrawn(self) -> Bool {
         all x: Account {
@@ -939,6 +1019,169 @@ impl State {
                     _ => true,
                 }
             }
+        }
+    }
+
+    // ---- What makes them inductive (for `proved`: no shard is rewound) -------
+
+    fn alive(self, n: Attempt) -> Bool {
+        match self.rec {
+            Some(r) => r.attempt == n && (r.phase == Preparing || r.phase == Committing),
+            None => false,
+        }
+    }
+
+    // A leg a client may ask for, of an attempt handed out; of the
+    // current one, a leg of its transfer.
+    fn leg_known(self, x: Account, cp: Account, amount: Int, n: Attempt) -> Bool {
+        1 <= n
+        && n <= self.last
+        && ((amount == -1 && (x, cp) in PARAMS) || (amount == 1 && (cp, x) in PARAMS))
+        && match self.rec {
+            Some(r) => r.attempt == n ==> r.leg(x, cp, amount),
+            None => true,
+        }
+    }
+
+    fn applied(self, x: Account, cp: Account, amount: Int) -> Bool {
+        match self.entry[x] {
+            Some(e) => e.cp == cp && e.amount == amount,
+            None => false,
+        }
+    }
+
+    // Whether `x` has done, or can still do, its leg of the attempt that
+    // decided to commit.
+    fn committable(self, x: Account, cp: Account, amount: Int, n: Attempt) -> Bool {
+        self.applied(x, cp, amount)
+        || match self.hold[x] {
+            Some(h) => h.cp == cp && h.amount == amount && h.attempt == n && n in h.promised,
+            None => false,
+        }
+    }
+
+    // No shard is rewound, so nothing is lost.
+    fn nothing_lost(self) -> Bool {
+        !self.rewound
+        && self.lost_run == {}
+        && self.missing == {}
+        && (
+            all x: Account {
+                self.tomb[x] == 0 && self.saved[x] == None
+            }
+        )
+        && match self.rec {
+            Some(r) => r.lost == {},
+            None => true,
+        }
+    }
+
+    fn entries_paired(self) -> Bool {
+        all x: Account {
+            match self.entry[x] {
+                None => true,
+                Some(e) => self.hold[x] == None
+                && (
+                    (e.amount == -1 && (x, e.cp) in PARAMS)
+                    || (e.amount == 1 && (e.cp, x) in PARAMS)
+                ),
+            }
+        }
+    }
+
+    fn holds_known(self) -> Bool {
+        all x: Account {
+            match self.hold[x] {
+                None => true,
+                Some(h) => self.leg_known(x, h.cp, h.amount, h.attempt)
+                && (h.amount == -1 ==> self.balance[x] >= 1),
+            }
+        }
+    }
+
+    fn adopted_from_earlier(self) -> Bool {
+        all x: Account {
+            match self.hold[x] {
+                None => true,
+                Some(h) => match h.adopted {
+                    None => true,
+                    Some(o) => 1 <= o && o <= h.attempt,
+                },
+            }
+        }
+    }
+
+    fn answers_known(self) -> Bool {
+        all x: Account {
+            match self.asking[x] {
+                None => true,
+                Some(a) => self.leg_known(x, a.hold.cp, a.hold.amount, a.hold.attempt)
+                && match a.decision {
+                    Commit => a.about == Some(a.hold.attempt)
+                    && a.hold.attempt in self.decided
+                    && (self.alive(a.hold.attempt) || self.applied(x, a.hold.cp, a.hold.amount)),
+                    Abort => !self.alive(a.hold.attempt),
+                    Pending => true,
+                },
+            }
+        }
+    }
+
+    fn messages_known(self) -> Bool {
+        all m in self.net {
+            match m {
+                Prepare(l) => self.leg_known(l.account, l.cp, l.amount, l.attempt),
+                Commit(l) => self.leg_known(l.account, l.cp, l.amount, l.attempt)
+                && l.attempt in self.decided
+                && (self.alive(l.attempt) || self.applied(l.account, l.cp, l.amount)),
+                Abort(l) => self.leg_known(l.account, l.cp, l.amount, l.attempt)
+                && !self.alive(l.attempt),
+            }
+        }
+    }
+
+    fn vote_holds(self, x: Account, cp: Account, amount: Int, n: Attempt) -> Bool {
+        match self.votes[x] {
+            None => true,
+            Some(Yes) => !self.applied(x, cp, amount) && self.committable(x, cp, amount, n),
+            Some(Applied) => self.applied(x, cp, amount),
+            Some(No) => !self.applied(x, cp, amount),
+        }
+    }
+
+    fn record_and_legs_agree(self) -> Bool {
+        match self.rec {
+            None => true,
+            Some(r) => r.attempt == self.last
+            && 1 <= r.known_since
+            && r.known_since <= r.attempt
+            && (r.from, r.to) in PARAMS
+            && match r.phase {
+                Preparing => self.acks == {}
+                && !(r.attempt in self.decided)
+                && self.vote_holds(r.from, r.to, -1, r.attempt)
+                && self.vote_holds(r.to, r.from, 1, r.attempt),
+                Committing => r.attempt in self.decided
+                && self.committable(r.from, r.to, -1, r.attempt)
+                && self.committable(r.to, r.from, 1, r.attempt)
+                && (r.from in self.acks ==> self.applied(r.from, r.to, -1))
+                && (r.to in self.acks ==> self.applied(r.to, r.from, 1))
+                && all x: Account {
+                    match self.entry[x] {
+                        None => true,
+                        Some(e) => e.by == r.attempt && r.leg(x, e.cp, e.amount),
+                    }
+                },
+                Committed => self.applied(r.from, r.to, -1) && self.applied(r.to, r.from, 1),
+                _ => !(r.attempt in self.decided),
+            },
+        }
+    }
+
+    fn numbers_grow(self) -> Bool {
+        0 <= self.last
+        && all n in self.decided {
+            1 <= n && n <= self.last
         }
     }
 
@@ -1060,6 +1303,7 @@ model fixed {
     next = State::next;
     invariants = [
         State::conserved,
+        State::no_leg_alone,
         State::never_overdrawn,
         State::commits_once,
         State::promised_holds_only,
