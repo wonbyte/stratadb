@@ -186,3 +186,15 @@ model end_overwrites {
     properties = [];
     expect = invariant(State::never_later);
 }
+
+// The same for every delay: DELAY is left unbound, so `spock check`
+// proves never_later by induction (spock prove), not by search. (A proof
+// covers no liveness: `served` stays with the models above.)
+model proved {
+    const SCHEDULE_KEEPS = true;
+    const END_KEEPS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::never_later];
+    deadlock = false;
+}

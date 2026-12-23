@@ -327,3 +327,12 @@ model promotion_keeps_leases {
     const PROMOTION_ENDS_LEASES = false;
     expect = invariant(State::no_stale_token_accepted);
 }
+
+// The code as it is, with room for the runs of the real lease rules that
+// test/kv/lease-trace.test.ts records (specs/traces/lease/): `spock
+// trace` checks each recorded run against this model.
+model traced {
+    ..fixed;
+    const MAX_T = 8;
+    const MAX_SEQ = 8;
+}

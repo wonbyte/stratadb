@@ -30,7 +30,7 @@ npx vitest run test/core/retry.test.ts                  # one test file
 npx vitest run test/core/retry.test.ts -t "overloaded"  # tests whose name matches
 npm run sim -- --seeds 20 --from 1   # the cluster simulation, more seeds (3 run in the check)
 npm run sim -- --from 42 --seeds 1   # replay one failing seed (the failure prints this line)
-scripts/spock.sh                                   # specs formatted, then every model
+scripts/spock.sh                                   # specs formatted, every model, then the recorded traces
 scripts/spock.sh check specs/transfer.spock --model fixed   # one model
 scripts/spock.sh fmt specs                         # format the specs
 npm run compat             # this client against the oldest supported server
@@ -215,7 +215,9 @@ operator-console`), inlined by `scripts/build-console.mjs`;
   (the seeded cluster simulation: `world.ts` the faults and the virtual
   clock, `order.ts` the order concurrent work takes effect in, `run.ts` the workload, `model.ts` the checkers; `scripts/sim.mjs`
   runs more seeds, `.github/workflows/sim.yml` nightly).
-  `specs/`: spock models of the protocols.
+  `specs/`: spock models of the protocols; `specs/traces/`: runs of the
+  real code a test records (`test/kv/lease-trace.test.ts`), which the
+  check gives to `spock trace`.
 - `.semguard/rules/*.dl`: one semguard rule per security invariant;
   `.semguard/fixture/`: a caught and an allowed example of each.
 - `scripts/`: `tool.sh`, `semguard.sh`, `semguard-ratchet.mjs`, `semguard-fixture.mjs`,
