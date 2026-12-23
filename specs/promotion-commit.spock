@@ -1,0 +1,170 @@
+// A promotion's commit and another writer of the shard map
+// (src/directory/promotions.ts, the `committing` step and
+// givesCopiesTheirSlots; src/directory/store.ts writePlacements).
+//
+// A promotion is planned with the map version its commit will write: the
+// version it read, plus one. Its commit step, in one transaction, writes
+// the copies' slots into the map at that version when the map is still one
+// below it, and then moves the promotion on to purging, where each source
+// shard deletes the rows of the slots it gave up. The step may run again
+// (the alarm, a second run of the Directory): a map already at the
+// promotion's version is then taken as its own commit, done before.
+//
+// Placements are stored in the same row, and a change to them is a new
+// version of the map too. A placement changed while a promotion waits to
+// commit brought the map to the promotion's version without the copies in
+// it; the commit step took that for its own commit and went on to purge:
+// the sources deleted rows of slots the map still gave them.
+//
+// The fixes: writePlacements is refused while a promotion is stored (as a
+// slot move is), and the commit step, finding the map at its version,
+// checks that it names each copy for its slots before it moves on.
+//
+// What must hold:
+// - purge_after_copies: the promotion moves on to purging, and a source
+//   purges, only once the map names the copies;
+// - ends (liveness, the Directory's alarm running): the promotion ends.
+//
+// Abstracted away: the steps before the commit and what a purge deletes
+// (promotion.spock), slot moves (refused during a promotion, by the same
+// check, before this fix), the slots and copies (one flag: the map names
+// the copies or not), and publishing the map to KV.
+
+// Changes to the placements, at most.
+const PLACEMENTS: Int;
+// writePlacements is refused while a promotion is stored.
+const PLACEMENTS_REFUSED: Bool;
+// The commit step checks the map's slots, not its version alone.
+const COMMIT_CHECKS_SLOTS: Bool;
+
+type Promo =
+    | Committing
+    | Purging
+    | Ended
+
+struct State {
+    // The map's version, counted from the one the promotion was planned
+    // at: its commit writes version 1.
+    version: Int,
+    // The map names the copies for their slots.
+    names_copies: Bool,
+    promo: Promo,
+    // The sources deleted the slots' rows.
+    purged: Bool,
+    placements: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { version: 0, names_copies: false, promo: Committing, purged: false, placements: 0, }
+    }
+
+    // An operator changes a placement (writePlacements).
+    action place(self) -> State {
+        require self.placements < PLACEMENTS;
+        require !(PLACEMENTS_REFUSED && self.promo != Ended);
+        Self {
+            ..self,
+            version: self.version + 1,
+            placements: self.placements + 1,
+        }
+    }
+
+    // The commit step: it writes the map, or finds it written, or throws
+    // (and is tried again).
+    action commit(self) -> State {
+        require self.promo == Committing;
+        if self.version == 0 {
+            Self {
+                ..self,
+                version: 1,
+                names_copies: true,
+                promo: Purging,
+            }
+        } else {
+            // A later version throws too. (`spock lint` reports this guard
+            // as redundant: where it refuses, the check of the slots does.)
+            require self.version == 1;
+            require !COMMIT_CHECKS_SLOTS || self.names_copies;
+            Self {
+                ..self,
+                promo: Purging,
+            }
+        }
+    }
+
+    action purge(self) -> State {
+        require self.promo == Purging;
+        Self {
+            ..self,
+            purged: true,
+            promo: Ended,
+        }
+    }
+
+    action next(self) -> State {
+        any { self.place(), self.commit(), self.purge(), }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn purge_after_copies(self) -> Bool {
+        (self.promo != Committing ==> self.names_copies) && (self.purged ==> self.names_copies)
+    }
+
+    fn stored(self) -> Bool {
+        self.promo != Ended
+    }
+
+    fn ended(self) -> Bool {
+        self.promo == Ended
+    }
+
+    fn ends() -> Temporal {
+        leads_to(State::stored, State::ended)
+    }
+}
+
+model fixed {
+    const PLACEMENTS = 2;
+    const PLACEMENTS_REFUSED = true;
+    const COMMIT_CHECKS_SLOTS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::purge_after_copies];
+    properties = [State::ends];
+    fairness = [
+        weakly_fair(fn(s: State) { s.commit() }),
+        weakly_fair(fn(s: State) { s.purge() }),
+    ];
+    // Ended, with the placements changed: nothing more happens.
+    deadlock = false;
+}
+
+// The code before: a placement changed while the promotion waits to
+// commit, and the sources purge slots the map still gives them.
+model placement_during_promotion {
+    ..fixed;
+    const PLACEMENTS_REFUSED = false;
+    const COMMIT_CHECKS_SLOTS = false;
+    properties = [];
+    expect = invariant(State::purge_after_copies);
+}
+
+// The commit's check alone keeps the rows: it never moves on to a purge
+// without the copies in the map.
+model slots_check_alone {
+    ..fixed;
+    const PLACEMENTS_REFUSED = false;
+    properties = [];
+}
+
+// But the promotion then never ends (the step fails each time, as its
+// comment says: loudly, before any purge). The refusal is what lets it
+// commit.
+model slots_check_alone_stuck {
+    ..fixed;
+    const PLACEMENTS_REFUSED = false;
+    invariants = [];
+    expect = property(State::ends);
+}

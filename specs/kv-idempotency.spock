@@ -1,13 +1,16 @@
 // Idempotency keys shared by single-slot writes and multi-slot key-value
 // transactions (src/kv/kv.ts commitKeys, src/kv/txn.ts prepareKvPart,
-// commitKvPart and abortKvPart, driven by src/coordinator/kv-commits.ts).
+// commitKvPart and abortKvPart, driven by src/coordinator/kv-commits.ts),
+// and by lease and queue calls (src/kv/keyed.ts findKeyed and recordKeyed).
 //
 // A multi-slot transaction's id is the client's Idempotency-Key, and each
 // slot's part records its commit under that key (kv_commits), as a
 // single-slot write does. A client reuses the key: one transaction writes a
 // key in each of two slots, and a single-slot write (another digest, so
 // another fingerprint) writes a third key in the first slot, which the
-// transaction does not lock. Either may be sent again at any time. The
+// transaction does not lock. A lease or queue call in that slot, under the
+// same key again, records what it did in the same table. Any of them may
+// be sent again at any time. The
 // coordinator prepares each part, decides, and tells each part to commit or
 // abort; every call may be repeated, and its reply may be lost, and a
 // transaction still preparing may be given up.
@@ -20,7 +23,9 @@
 //   write's only where its write did;
 // - the key is never taken from a prepared transaction: no slot holds a
 //   prepared part next to a record of another commit under the same key
-//   (commit 60bc21a: commitKeys refuses it).
+//   (commit 60bc21a: commitKeys refuses it; findKeyed refuses a lease or
+//   queue call the same way);
+// - a transaction decided to commit can commit in every slot.
 //
 // Abstracted away: values and versions (a write landed or not), read
 // validation and locks (a part's prepare may simply be refused), attempts
@@ -35,12 +40,16 @@ type Slot;
 // own.
 const COMMIT_KEYS_CHECKS_PARTS: Bool;
 const COMMIT_PART_CHECKS_FINGERPRINT: Bool;
+// findKeyed refuses a key a part prepared in its slot holds, as commitKeys
+// does.
+const KEYED_CHECKS_PARTS: Bool;
 // The slot of the single-slot write.
 const FIRST: Slot;
 
 type Fp =
     | Txn
     | Other
+    | Keyed
 
 type Phase =
     | Idle
@@ -63,6 +72,8 @@ struct State {
     txn_wrote: Map<Slot, Bool>,
     // Whether the single write landed, and what its caller was told.
     single_wrote: Bool,
+    // Whether the lease or queue call took effect.
+    keyed_done: Bool,
     phase: Phase,
     votes: Map<Slot, Option<Vote>>,
     acks: Set<Slot>,
@@ -75,6 +86,7 @@ impl State {
             part: {s -> false for s: Slot},
             txn_wrote: {s -> false for s: Slot},
             single_wrote: false,
+            keyed_done: false,
             phase: Idle,
             votes: {s -> None for s: Slot},
             acks: {},
@@ -99,6 +111,20 @@ impl State {
                     single_wrote: true,
                 }
             },
+        }
+    }
+
+    // ---- A lease or queue call (findKeyed, then recordKeyed) ----------------
+
+    action keyed_call(self) -> State {
+        // The part is looked for before the record, as in the code; a
+        // record there (its own is a replay) changes nothing either way.
+        require !(KEYED_CHECKS_PARTS && self.part[FIRST]);
+        require self.record[FIRST] == None;
+        Self {
+            ..self,
+            record: self.record.update(FIRST, Some(Keyed)),
+            keyed_done: true,
         }
     }
 
@@ -270,6 +296,7 @@ impl State {
     action next(self) -> State {
         any {
             self.single_write(),
+            self.keyed_call(),
             self.begin(),
             self.decide(),
             self.give_up(),
@@ -300,12 +327,22 @@ impl State {
         all s: Slot {
             (self.record[s] == Some(Txn)) == self.txn_wrote[s]
             && (self.record[s] == Some(Other) ==> s == FIRST && self.single_wrote)
+            && (self.record[s] == Some(Keyed) ==> s == FIRST && self.keyed_done)
+        }
+    }
+
+    // A transaction decided to commit can still commit in every slot:
+    // each has committed, or holds its part with the key free.
+    fn commit_can_finish(self) -> Bool {
+        self.phase == Committing
+        ==> all s: Slot {
+            self.txn_wrote[s] || (self.part[s] && self.record[s] == None)
         }
     }
 
     fn key_not_taken(self) -> Bool {
         all s: Slot {
-            self.part[s] ==> self.record[s] != Some(Other)
+            self.part[s] ==> self.record[s] != Some(Other) && self.record[s] != Some(Keyed)
         }
     }
 }
@@ -315,12 +352,14 @@ model fixed {
     const FIRST = s1;
     const COMMIT_KEYS_CHECKS_PARTS = true;
     const COMMIT_PART_CHECKS_FINGERPRINT = true;
+    const KEYED_CHECKS_PARTS = true;
     init = State::init;
     next = State::next;
     invariants = [
         State::all_or_nothing,
         State::records_match,
         State::key_not_taken,
+        State::commit_can_finish,
     ];
     deadlock = false;
 }
@@ -365,4 +404,29 @@ model part_check_keeps_writes {
         State::all_or_nothing,
         State::records_match,
     ];
+}
+
+// findKeyed before its check: a lease or queue call sent under the key of
+// a transaction prepared in its slot records itself there. The
+// transaction's commit in that slot then finds another fingerprint and
+// fails for ever, while its other slot commits: the transaction stays
+// applied in part.
+model keyed_takes_key {
+    ..fixed;
+    const KEYED_CHECKS_PARTS = false;
+    invariants = [
+        State::all_or_nothing,
+        State::records_match,
+        State::key_not_taken,
+    ];
+    expect = invariant(State::key_not_taken);
+}
+
+// The same, held to what the transaction's caller sees: decided to
+// commit, it can no longer commit in that slot.
+model keyed_takes_key_stuck {
+    ..fixed;
+    const KEYED_CHECKS_PARTS = false;
+    invariants = [State::commit_can_finish];
+    expect = invariant(State::commit_can_finish);
 }
