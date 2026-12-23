@@ -17,7 +17,7 @@
  * held still (`vi.spyOn(Date, "now")`) so that no cache's time runs out
  * between the two.
  */
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG, type RuntimeConfig } from "../../src/core/config";
@@ -184,7 +184,8 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
   "POST /search (search on)": {
     "objects Shard": 4,
     "rpc Shard.searchText": 4,
-    "sql Shard": 32,
+    // One hit; 32 with none.
+    "sql Shard": 35,
   },
   "GET /whoami (API_TOKEN)": {},
   "GET /whoami (client)": {
@@ -724,11 +725,23 @@ describe("search, whoami, MCP", () => {
         "beta words",
       ),
     );
-    await costOf("POST /search (search on)", () =>
-      request("POST", "/search", env.API_TOKEN, {
-        query: "words",
-        prefix: "cost-doc/",
-      }),
+    // A search costs three statements a hit, so it has to find the same
+    // each time: "alpha" is in one document, indexed here (the alarm would
+    // in its own time), and not in what the PUT above wrote.
+    for (const name of allShardNames()) {
+      await runDurableObjectAlarm(shardStub(name));
+    }
+    await costOf(
+      "POST /search (search on)",
+      () =>
+        request("POST", "/search", env.API_TOKEN, {
+          query: "alpha",
+          prefix: "cost-doc/",
+        }),
+      async (response) => {
+        const found = await response.json<{ results: { key: string }[] }>();
+        expect(found.results.map((hit) => hit.key)).toEqual(["cost-doc/a"]);
+      },
     );
   });
 
