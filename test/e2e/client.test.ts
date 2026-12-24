@@ -1694,9 +1694,11 @@ describe("client: retries", () => {
 
   it("checks health and sends the caller name", async () => {
     const callers: (string | null)[] = [];
+    const authorized: boolean[] = [];
     const db = client({
       caller: "client-test",
       fetch: (request) => {
+        authorized.push(request.headers.has("authorization"));
         callers.push(request.headers.get("x-stratadb-caller"));
         return worker(request);
       },
@@ -1704,6 +1706,8 @@ describe("client: retries", () => {
     expect(await db.health()).toBe(true);
     await db.kv.get(unique("k"));
     expect(callers).toEqual(["client-test", "client-test"]);
+    // /health needs no token, so it is not given one.
+    expect(authorized).toEqual([false, true]);
     expect(() => new Strata({ token: "t" })).toThrow(TypeError);
   });
 });

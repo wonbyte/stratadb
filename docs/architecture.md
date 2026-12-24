@@ -1184,21 +1184,20 @@ what must hold. Each file says in its header what it covers, what must hold
 and what it leaves out, and puts a model of the bug a fix closed (expected
 to fail) next to the model of the code as it is (expected to pass).
 
-Every spec but `slot-moves` also has a model named `proved`, whose
+Every spec also has a model named `proved` (for slot moves, one per part
+of a step, in `specs/proofs/slot-moves.spock`), whose
 invariants spock proves by induction (`spock prove`) instead of by search
 at one size. Most leave a constant or a type unbound, and the proof holds
 for every value of it: any number of attempts and of messages in flight
-for a transfer, any number of commits for the change push. Where the
+for a transfer, any number of commits for the change push, any number of
+moves, writes and faults for a slot moving between two shards. Where the
 invariants alone do not carry the induction, the spec states the stronger
 facts that do (`inductive`): they say why the protocol is right, state by
-state. Four proofs take too long for `npm run check` and are kept in
+state. Five proofs take too long for `npm run check` and are kept in
 `specs/proofs/`, each a model of the spec of the same name (`npm run
 proofs`; `.github/workflows/proofs.yml` runs them when a spec changes).
 
-What is only searched, not proved: slot moves (two moves, three writes and
-two faults between two shards; `slot-moves` states the facts that should
-carry a proof, and searches them too, but spock's solver runs out of time
-on a few steps); every liveness property (that a move, a saga or a
+What is only searched, not proved: every liveness property (that a move, a saga or a
 promotion ends), which no proof here covers; a transfer with a shard
 rewound (the `rewound` models of `transfer`); the late, repeated and
 concurrent steps of a promotion (`steps` in `promotion`); and a multi-slot

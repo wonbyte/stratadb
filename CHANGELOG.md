@@ -25,13 +25,14 @@ changes.
   request is sent, Cancel reads Close.
 - Docs: a client's budget counters go by its name, so deleting and
   creating it again does not reset them (no change in behavior).
-- Checks: every spec in `specs/` but one now has invariants proved by
+- Checks: every spec in `specs/` now has invariants proved by
   induction, not only searched at a small size (`proved`): among them
-  transfers for any number of attempts and messages, and the change
+  transfers for any number of attempts and messages, slot moves for any
+  number of moves, writes and faults, and the change
   push, the export and the change feed for any number of commits. The
-  quicker proofs run in `npm run check`; four slow ones are in
+  quicker proofs run in `npm run check`; five slow ones are in
   `specs/proofs/` (`npm run proofs`, and a workflow that runs when a spec
-  changes). Slot moves, liveness and the models of a rewound shard stay
+  changes). Liveness and the models of a rewound shard stay
   searched (docs/architecture.md, "How it is verified"). No change to the Worker or the client.
 - Checks: spock 0.20.0 (was 0.19.0), pinned by SHA-256 in
   `scripts/tool.sh`; every model searched gives the same verdict, and
@@ -2520,6 +2521,10 @@ shard, a few keys or the whole cluster, per-client tokens, rate limits,
 structured logs, tracing and metrics. See the git history for details.
 
 ## Client
+
+### Unreleased
+
+- `health()` no longer sends the token: the route needs none.
 
 ### 0.6.1
 

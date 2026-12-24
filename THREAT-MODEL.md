@@ -523,8 +523,8 @@ and the docs site do not ship in the Worker.
     move's source serves again even when its target is gone for good. A placement's carve of a slot is
     such a move narrowed to a prefix (I60). Enforced: `src/slots/ownership.ts`
     `requireOwned`, `src/shard/slot-moves.ts` `requireFresh`, `requireNewerMove`, `src/shard/slot-rpcs.ts` (the slot
-    calls), `src/directory/moves.ts` (`moveOn`, `abortMove`); modelled in `specs/slot-moves.spock` (searched
-    for two moves, three writes and two faults; not proved for any number), the copy of
+    calls), `src/directory/moves.ts` (`moveOn`, `abortMove`); modelled in `specs/slot-moves.spock` (proved
+    for any number of moves, writes and faults between two shards in `specs/proofs/slot-moves.spock`), the copy of
     holds across a rollback in `specs/holds-paging.spock`, and the alarm working through moves while one
     fails for good in `specs/move-alarm.spock`; that no
     fence, version or sequence number is taken from the clock is checked by semguard `clock-orders-nothing`.

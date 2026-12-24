@@ -2,6 +2,8 @@ import { describe, expect, inject, it } from "vitest";
 import npmrcText from "../../.npmrc?raw";
 import packageText from "../../package.json?raw";
 import runbookText from "../../docs/runbook.md?raw";
+import slotMovesProof from "../../specs/proofs/slot-moves.spock?raw";
+import slotMovesSpec from "../../specs/slot-moves.spock?raw";
 
 declare module "vitest" {
   interface ProvidedContext {
@@ -460,6 +462,38 @@ describe("workflows", () => {
     expect(new Set(named)).toEqual(new Set(proofs));
     expect(text.match(/^ {6}- "specs\/\*\*\.spock"$/gm)).toHaveLength(2);
     expect(text).toMatch(/scripts\/spock\.sh proofs "\$PROOF"/);
+  });
+
+  // The slot-move proof is one model per part of the spec's `next`: a step
+  // added to the spec and not to the proof would go unproved unseen.
+  it("proves every part of a slot move's steps", () => {
+    const calls = (action: string): string[] => {
+      const body = new RegExp(
+        `^    action ${action}\\(self\\) -> State \\{\\n([^]*?)^    \\}$`,
+        "m",
+      ).exec(slotMovesSpec)?.[1];
+      return [...(body ?? "").matchAll(/self\.(\w+)\(/g)].map(
+        (m) => m[1] ?? "",
+      );
+    };
+    expect(calls("next")).toEqual(["step", "around"]);
+    expect(calls("step")).toEqual(["directory", "deliver_any"]);
+    const deliveries = calls("deliver_any");
+    expect(deliveries).toHaveLength(10);
+    const proved = [
+      ...slotMovesProof.matchAll(/^    next = slot_moves::State::(\w+);$/gm),
+    ].map((m) => m[1]);
+    expect(new Set(proved)).toEqual(
+      new Set(["directory", "around", ...deliveries]),
+    );
+    expect(proved).toHaveLength(deliveries.length + 2);
+    // Each other model only changes the part it proves.
+    expect(slotMovesProof.match(/^model /gm)).toHaveLength(proved.length);
+    expect(
+      slotMovesProof.match(
+        /^model \w+ \{\n    \.\.directory;\n    next = .+;\n\}$/gm,
+      ),
+    ).toHaveLength(proved.length - 1);
   });
 
   // The client against the oldest server it supports (client/README.md,

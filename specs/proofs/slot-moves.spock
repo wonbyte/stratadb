@@ -1,0 +1,121 @@
+// `fixed` for any number of moves, writes and faults, all left unbound
+// (still one slot and two shards): spock proves the invariants by
+// induction. A proof covers no liveness: `finishes` stays a search.
+//
+// One model per part of the spec's `next`. Every part starts from the
+// facts below and keeps them, so any run of steps, each of some part,
+// keeps them; the solver does not finish the whole of `next` at once.
+// test/repo/repo-config.test.ts checks that every part of `next` has its
+// model here.
+
+type Shard =
+    | A
+    | B
+
+const MOVES: Int;
+const WRITES: Int;
+const FAULTS: Int;
+
+use slot_moves {
+    type Shard = Shard;
+    const MOVES = MOVES;
+    const WRITES = WRITES;
+    const FAULTS = FAULTS;
+    const FIRST = A;
+    const LATE = true;
+    const DOWN = true;
+    const ABORT_TARGET_FIRST = true;
+    const GIVE_UP = true;
+    const OWNERSHIP_CHECK = true;
+    const TRACK_CHANGES = true;
+    const FREEZE = true;
+    const MOVE_IDS = true;
+    const FENCING = true;
+}
+
+model directory {
+    assumptions = [slot_moves::bounds];
+    init = slot_moves::State::init;
+    next = slot_moves::State::directory;
+    invariants = [
+        slot_moves::State::no_write_lost,
+        slot_moves::State::one_owner,
+        slot_moves::State::writes_at_owner,
+        slot_moves::State::settled,
+    ];
+    inductive = [
+        slot_moves::State::writes_at_owner,
+        slot_moves::State::numbers_known,
+        slot_moves::State::records_known,
+        slot_moves::State::owner_is_up,
+        slot_moves::State::others_apart,
+        slot_moves::State::owner_at_rest,
+        slot_moves::State::source_in_step,
+        slot_moves::State::target_in_step,
+        slot_moves::State::clean_is_copied,
+        slot_moves::State::answers_true,
+        slot_moves::State::skipped_is_down,
+        slot_moves::State::calls_numbered,
+        slot_moves::State::old_moves_seen,
+        slot_moves::State::old_ranks_seen,
+        slot_moves::State::old_repeats_done,
+        slot_moves::State::calls_of_the_move,
+        slot_moves::State::pages_true,
+    ];
+    deadlock = false;
+}
+
+model around {
+    ..directory;
+    next = slot_moves::State::around;
+}
+
+model deliver_begin_import {
+    ..directory;
+    next = slot_moves::State::deliver_begin_import;
+}
+
+model deliver_begin_tracking {
+    ..directory;
+    next = slot_moves::State::deliver_begin_tracking;
+}
+
+model deliver_export_page {
+    ..directory;
+    next = slot_moves::State::deliver_export_page;
+}
+
+model deliver_import_page {
+    ..directory;
+    next = slot_moves::State::deliver_import_page;
+}
+
+model deliver_begin_export {
+    ..directory;
+    next = slot_moves::State::deliver_begin_export;
+}
+
+model deliver_export_delta {
+    ..directory;
+    next = slot_moves::State::deliver_export_delta;
+}
+
+model deliver_activate {
+    ..directory;
+    next = slot_moves::State::deliver_activate;
+}
+
+model deliver_release {
+    ..directory;
+    next = slot_moves::State::deliver_release;
+}
+
+model deliver_abort_import {
+    ..directory;
+    next = slot_moves::State::deliver_abort_import;
+}
+
+model deliver_abort_export {
+    ..directory;
+    next = slot_moves::State::deliver_abort_export;
+}
