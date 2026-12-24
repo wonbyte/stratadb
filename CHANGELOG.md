@@ -2522,9 +2522,13 @@ structured logs, tracing and metrics. See the git history for details.
 
 ## Client
 
-### Unreleased
+### 0.6.2
+
+It needs the same servers as 0.6.1.
 
 - `health()` no longer sends the token: the route needs none.
+- The README opens with a short summary, and retries and errors have
+  sections of their own.
 
 ### 0.6.1
 

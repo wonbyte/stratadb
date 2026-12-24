@@ -241,7 +241,9 @@ describe("suspending a client", () => {
     const put = await as(agent.token, "PUT", `/kv/${key}`, "v1");
     expect(put.status).toBe(201);
     await put.body?.cancel();
-    const until = runtimeNow() + 300;
+    // Far off, so that it cannot end while the requests below run, however
+    // slow the machine or many the shards (the rollback check's slice).
+    const until = runtimeNow() + 3_600_000;
     const response = await callJson(
       "POST",
       `/admin/clients/${agent.name}/suspend`,
@@ -269,8 +271,16 @@ describe("suspending a client", () => {
       until,
       scope: "writes",
     });
-    // At its end it lifts by itself.
-    await clockPast(until + 20);
+    // At its end it lifts by itself: the same suspension, given a near one.
+    const short = await callJson(
+      "POST",
+      `/admin/clients/${agent.name}/suspend`,
+      { scope: "writes", forSeconds: 1 },
+    );
+    expect(short.status).toBe(200);
+    const end = (await short.json<{ until: number }>()).until;
+    expect(end).toBeLessThan(until);
+    await clockPast(end + 20);
     const later = await as(agent.token, "PUT", `/kv/${key}`, "v3");
     expect(later.status).toBe(200);
     await later.body?.cancel();
