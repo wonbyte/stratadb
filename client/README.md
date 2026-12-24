@@ -562,11 +562,11 @@ the [changelog](../CHANGELOG.md) ("Server"); servers before 0.2.0 are
 `main` at a commit, and report their version only as the MCP
 `serverInfo.version` 0.1.0.
 
-| Client     | Needs a server                                   | Uses from a newer server                                                                   |
-| ---------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------ |
-| Unreleased | `main` from `8e56129` (2026-12-17) on, or 0.2.0+ | nothing more                                                                               |
-| 0.6.0      | `main` from `8e56129` (2026-12-17) on, or 0.2.0+ | `serverVersion` and `features` (0.2.0): `server()`, `unsupported`; branches, sagas (0.2.0) |
-| 0.5.0      | `main` from `8e56129` (2026-12-17) on, or 0.2.0+ | nothing more                                                                               |
+| Client | Needs a server                                   | Uses from a newer server                                                                   |
+| ------ | ------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| 0.6.1  | `main` from `8e56129` (2026-12-17) on, or 0.2.0+ | nothing more                                                                               |
+| 0.6.0  | `main` from `8e56129` (2026-12-17) on, or 0.2.0+ | `serverVersion` and `features` (0.2.0): `server()`, `unsupported`; branches, sagas (0.2.0) |
+| 0.5.0  | `main` from `8e56129` (2026-12-17) on, or 0.2.0+ | nothing more                                                                               |
 
 Each pull request runs the client's end-to-end tests against the oldest
 server in the table (`scripts/compat-check.mjs`; CONTRIBUTING.md,
