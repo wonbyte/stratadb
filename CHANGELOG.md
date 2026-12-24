@@ -2521,7 +2521,9 @@ structured logs, tracing and metrics. See the git history for details.
 
 ## Client
 
-### Unreleased
+### 0.6.1
+
+Bug fixes only. It needs the same servers as 0.6.0.
 
 - **Fixed: an error's `code` could be an object or a number.** An error
   body that is JSON but not stratadb's (a proxy's or the platform's
