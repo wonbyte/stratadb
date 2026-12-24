@@ -2614,13 +2614,25 @@ export class Sim {
       write: true,
     });
     this.note(`promote ${source} -> ${copy}: ${answer.status}`);
+    // After any other answer than 200 the promotion may still be under way.
+    // Until its source is fenced, the source takes writes that the copy does
+    // not have, so the clients wait for its end, as the runbook asks.
+    let after = answer.status === 200 ? null : await this.shardMap();
+    for (
+      let round = 0;
+      answer.status !== 200 && after?.promotion !== false && round < 40;
+      round++
+    ) {
+      await this.world.runAlarms();
+      this.world.advance(1_000);
+      after = await this.shardMap();
+    }
     const leases = LEASES.filter(
       (lease) => map.slots[slotOf(lease)] === source,
     );
     if (leases.length === 0) {
       return;
     }
-    const after = answer.status === 200 ? null : await this.shardMap();
     // Any other answer than 200 may be of a promotion that never began,
     // or that the alarm finishes later: only a map that has the copy in
     // service says that it is done.
@@ -3009,9 +3021,10 @@ function classify(
     return "retry";
   }
   const code = codeOf(answer);
-  if (unknownBefore && GUARD_CODES.has(code)) {
+  if (unknownBefore && (GUARD_CODES.has(code) || code === "schema_violation")) {
     // Refused before it was routed, after an earlier attempt that may
-    // have landed: the outcome is still unknown.
+    // have landed (one that met a location without the schema yet, say):
+    // the outcome is still unknown.
     return "stop";
   }
   return "failed";
