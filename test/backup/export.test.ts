@@ -29,7 +29,7 @@ import {
   unassignedShard,
   unique,
 } from "../support/helpers";
-import { runtimeNow } from "../support/clock";
+import { alarmRunByHand, runtimeNow } from "../support/clock";
 
 type ShardStub = DurableObjectStub<Shard>;
 
@@ -519,7 +519,7 @@ describe("export throughput and its backlog", () => {
     }
     const written = await cursors(shard);
     await runInDurableObject(shard, (_instance: Shard, state) =>
-      state.storage.setAlarm(runtimeNow()),
+      state.storage.setAlarm(alarmRunByHand()),
     );
     await runDurableObjectAlarm(shard);
     const after = await cursors(shard);

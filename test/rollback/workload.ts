@@ -1394,8 +1394,8 @@ async function drainPlacementMoves(id: number, steps: Steps): Promise<void> {
     }
     await runInDurableObject(directoryObject(), async (_instance, state) => {
       if ((await state.storage.getAlarm()) === null) {
-        // semguard: -tests-inject-time -- an alarm due now, by the runtime's clock; this file runs in the other release's tree too, which may have no test/support/clock.ts
-        await state.storage.setAlarm(Date.now());
+        // semguard: -tests-inject-time -- an alarm run by hand below, not due before (test/support/clock.ts alarmRunByHand); this file runs in the other release's tree too, which may have no test/support/clock.ts
+        await state.storage.setAlarm(Date.now() + 60_000);
       }
     });
     await runDurableObjectAlarm(directoryObject());
@@ -1412,8 +1412,8 @@ export async function runEveryAlarm(): Promise<void> {
       const stub = ns.get(id);
       await runInDurableObject(stub, async (_instance, state) => {
         if ((await state.storage.getAlarm()) === null) {
-          // semguard: -tests-inject-time -- an alarm due now, by the runtime's clock; this file runs in the other release's tree too, which may have no test/support/clock.ts
-          await state.storage.setAlarm(Date.now());
+          // semguard: -tests-inject-time -- an alarm run by hand below, not due before (test/support/clock.ts alarmRunByHand); this file runs in the other release's tree too, which may have no test/support/clock.ts
+          await state.storage.setAlarm(Date.now() + 60_000);
         }
       });
       await runDurableObjectAlarm(stub);

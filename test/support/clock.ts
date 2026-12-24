@@ -21,14 +21,24 @@ import { env } from "cloudflare:workers";
 
 /**
  * The runtime's clock: the `Date.now()` the code under test reads. Only
- * for times the code itself compares with its own clock: an alarm due now
- * (`setAlarm(runtimeNow())`), a stamp or deadline the code set from its
- * clock (`expiresAt > runtimeNow()`), a token's `iat`/`exp`, a record aged
- * into the past. Never to decide what a test expects of a window or a
- * boundary: for that, `startEarlyInWindow`.
+ * for times the code itself compares with its own clock: a stamp or
+ * deadline the code set from its clock (`expiresAt > runtimeNow()`), a
+ * token's `iat`/`exp`, a record aged into the past. Never to decide what a
+ * test expects of a window or a boundary: for that, `startEarlyInWindow`.
  */
 export function runtimeNow(): number {
   return Date.now();
+}
+
+/**
+ * When to set an alarm that the test then runs with
+ * `runDurableObjectAlarm`, which runs it whenever it is due. A minute
+ * ahead, never now: the runtime would start one due now by itself, and
+ * `runDurableObjectAlarm`, finding none set, returns at once, while that
+ * one is still at work.
+ */
+export function alarmRunByHand(): number {
+  return Date.now() + 60_000;
 }
 
 let probes = 0;

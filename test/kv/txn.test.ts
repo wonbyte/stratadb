@@ -24,7 +24,7 @@ import {
   unique,
   type ErrorBody,
 } from "../support/helpers";
-import { runtimeNow, instantBetween } from "../support/clock";
+import { alarmRunByHand, runtimeNow, instantBetween } from "../support/clock";
 
 beforeEach(async () => {
   await resetCluster();
@@ -253,7 +253,7 @@ describe("multi-slot key-value transactions", () => {
         "UPDATE kv_txns SET due_at = 1 WHERE txn_id = ?",
         txnId,
       );
-      await state.storage.setAlarm(runtimeNow());
+      await state.storage.setAlarm(alarmRunByHand());
     });
     await runDurableObjectAlarm(stub);
     expect((await stub.kvStatus(txnId))?.state).toBe("committed");
@@ -675,7 +675,7 @@ describe("a promoted copy's prepared parts", () => {
         "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 1 WHERE txn_id = ?",
         txnId,
       );
-      await state.storage.setAlarm(runtimeNow());
+      await state.storage.setAlarm(alarmRunByHand());
     });
     // The record is purged; what is left of it still answers.
     await runDurableObjectAlarm(stub);
@@ -696,7 +696,7 @@ describe("a promoted copy's prepared parts", () => {
         "UPDATE kv_committed SET forget_at = 1 WHERE txn_id = ?",
         txnId,
       );
-      await state.storage.setAlarm(runtimeNow());
+      await state.storage.setAlarm(alarmRunByHand());
     });
     await runDurableObjectAlarm(stub);
     expect(await stub.resolveKv({ txnId, attempt, slot: slotOf(a) })).toBe(
@@ -763,7 +763,7 @@ describe("a promoted copy's prepared parts", () => {
         "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 1 WHERE txn_id = ?",
         txnId,
       );
-      await state.storage.setAlarm(runtimeNow());
+      await state.storage.setAlarm(alarmRunByHand());
     });
     await runDurableObjectAlarm(stub);
     expect(await stub.kvStatus(txnId)).toBeNull();
@@ -851,7 +851,7 @@ describe("a promoted copy's prepared parts", () => {
         "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 1 WHERE txn_id = ?",
         txnId,
       );
-      await state.storage.setAlarm(runtimeNow());
+      await state.storage.setAlarm(alarmRunByHand());
     });
     await runDurableObjectAlarm(stub);
     expect(await stub.kvStatus(txnId)).toBeNull();
@@ -890,7 +890,7 @@ describe("a promoted copy's prepared parts", () => {
         "UPDATE kv_txns SET state = 'aborted', purge_at = 1, due_at = 1 WHERE txn_id = ?",
         txnId,
       );
-      await state.storage.setAlarm(runtimeNow());
+      await state.storage.setAlarm(alarmRunByHand());
     });
     await runDurableObjectAlarm(stub);
     expect(await stub.resolveKv({ txnId, attempt, slot: slotOf(a) })).toBe(
