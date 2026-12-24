@@ -1625,6 +1625,12 @@ What to know before promoting:
   the live data. It is still in the source's backup in R2 (under
   `shards/<source>/`) until retention deletes it, so you can restore a
   second copy to a later point and read it back from there.
+  That holds until the source is fenced, also when the request answered 503
+  and the promotion is still under way: until then the source goes on
+  accepting writes that the copy will not have. To lose none, stop the
+  callers before the restore (`readOnly` alone is best effort, see
+  Configuration), and let them back in only once `GET /admin/shard-map`
+  shows no `promotion`.
 - **Cross-shard transfers can be left half done.** A transfer whose leg on
   the source came after the restore point still has its other leg on
   another shard. The deep audit lists such transfers (`unpairedTransfers`,

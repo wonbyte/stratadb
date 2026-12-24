@@ -2614,13 +2614,13 @@ export class Sim {
       write: true,
     });
     this.note(`promote ${source} -> ${copy}: ${answer.status}`);
+    const after = answer.status === 200 ? null : await this.promotionEnd();
     const leases = LEASES.filter(
       (lease) => map.slots[slotOf(lease)] === source,
     );
     if (leases.length === 0) {
       return;
     }
-    const after = answer.status === 200 ? null : await this.shardMap();
     // Any other answer than 200 may be of a promotion that never began,
     // or that the alarm finishes later: only a map that has the copy in
     // service says that it is done.
@@ -2631,6 +2631,25 @@ export class Sim {
       // A promotion ends the leases of the slots it takes over.
       this.model.leasesEnded(leases, this.model.tick());
     }
+  }
+
+  /**
+   * Waits for a promotion that answered anything but 200 to end, one way
+   * or the other, and answers the map then (null if it was not seen to).
+   * Until its source is fenced, the source goes on taking writes, which
+   * are not in the copy: a client let back in before would see its
+   * acknowledged writes gone, as the runbook says it would.
+   */
+  private async promotionEnd(): ReturnType<Sim["shardMap"]> {
+    for (let round = 0; round < 40; round++) {
+      const map = await this.shardMap();
+      if (map !== null && !map.promotion) {
+        return map;
+      }
+      await this.world.runAlarms();
+      this.world.advance(1_000);
+    }
+    return null;
   }
 
   // ------------------------------------------------------------ settle
