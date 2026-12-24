@@ -2268,13 +2268,16 @@ export class Sim {
           // Served by another isolate: this one keeps answering that the
           // client is free for up to SUSPENSION_CACHE_MS, so the client's
           // writes meet the shards' check (or the exact path's gate).
-          // Never past `effectiveBy`, which bounds that.
-          rememberFreeForTests(
-            client,
-            typeof effectiveBy === "number"
-              ? effectiveBy - this.world.now
-              : undefined,
+          // Never past `effectiveBy`, which bounds that: this suspend's,
+          // or an earlier one's still in force, since an isolate that
+          // asked after that one was told of it.
+          const until = Math.min(
+            typeof effectiveBy === "number" ? effectiveBy : Infinity,
+            this.model.heldBy(client),
           );
+          if (until > this.world.now) {
+            rememberFreeForTests(client, until - this.world.now);
+          }
         }
         this.model.suspended(client, {
           answeredAt: this.model.tick(),
@@ -2364,8 +2367,7 @@ export class Sim {
       body: {},
       write: true,
     });
-    const status = answer?.json?.["changeset"] as
-      Record<string, unknown> | undefined;
+    const status = changesetOf(answer);
     if (answer === null || answer.status !== 200 || status === undefined) {
       if (answer !== null && answer.status >= 400 && answer.status < 500) {
         return; // Refused (a suspended proposer, say): still pending.
@@ -2612,12 +2614,22 @@ export class Sim {
       write: true,
     });
     this.note(`promote ${source} -> ${copy}: ${answer.status}`);
-    if (answer.status === 200 || answer.status === 0 || answer.status >= 500) {
+    const leases = LEASES.filter(
+      (lease) => map.slots[slotOf(lease)] === source,
+    );
+    if (leases.length === 0) {
+      return;
+    }
+    const after = answer.status === 200 ? null : await this.shardMap();
+    // Any other answer than 200 may be of a promotion that never began,
+    // or that the alarm finishes later: only a map that has the copy in
+    // service says that it is done.
+    const done =
+      answer.status === 200 ||
+      leases.every((lease) => after?.slots[slotOf(lease)] === copy);
+    if (done) {
       // A promotion ends the leases of the slots it takes over.
-      this.model.leasesEnded(
-        LEASES.filter((lease) => map.slots[slotOf(lease)] === source),
-        this.model.tick(),
-      );
+      this.model.leasesEnded(leases, this.model.tick());
     }
   }
 
@@ -2685,12 +2697,9 @@ export class Sim {
           path: `/admin/changesets/${encodeURIComponent(changeset.id)}`,
           write: false,
         });
-        if (answer.status === 200 && answer.json !== null) {
-          await this.changesetSettled(
-            changeset,
-            answer.json,
-            changeset.approving,
-          );
+        const status = changesetOf(answer);
+        if (answer.status === 200 && status !== undefined) {
+          await this.changesetSettled(changeset, status, changeset.approving);
         }
         if (changeset.approving !== null) {
           this.model.endWrites(changeset.approving, "open");
@@ -3019,6 +3028,13 @@ function digestOf(text: string): string {
     value = Math.imul(value, 0x01000193);
   }
   return (value >>> 0).toString(16);
+}
+
+/** The change set in the answer of a route under /admin/changesets. */
+function changesetOf(
+  answer: Answer | null,
+): Record<string, unknown> | undefined {
+  return answer?.json?.["changeset"] as Record<string, unknown> | undefined;
 }
 
 /** The runtime's timers, as they were before any world replaced them. */

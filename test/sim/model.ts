@@ -505,6 +505,19 @@ export class Model {
     }
   }
 
+  /**
+   * The earliest `effectiveBy` of the client's suspensions not resumed
+   * since: no isolate takes the client for free after it. Infinity
+   * without one.
+   */
+  heldBy(client: string): number {
+    return Math.min(
+      ...(this.suspensions.get(client) ?? [])
+        .filter((suspension) => suspension.resumedAt === null)
+        .map((suspension) => suspension.effectiveBy ?? Infinity),
+    );
+  }
+
   resumed(client: string, tick: number): void {
     for (const suspension of this.suspensions.get(client) ?? []) {
       suspension.resumedAt ??= tick;
