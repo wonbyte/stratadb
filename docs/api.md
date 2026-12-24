@@ -222,7 +222,8 @@ scope allows it:
 - `API_TOKEN` and clients without `keys` (or without `accounts`, for
   transfers) share one namespace, as they share every key and account:
   give each application's idempotency keys a prefix of its own (`shop:`
-  say) so they never collide.
+  say) so they never collide. A [change set](#change-sets)'s key is the
+  client's own either way: two clients may stage under the same key.
 
 ### Who am I
 
@@ -439,6 +440,9 @@ window resets. What counts:
   call. If it cannot be reached, the request is refused (503
   `unavailable`, nothing done): budgets fail closed. A client without a
   budget never reserves anything there.
+- The counters go by the client's name: one deleted and created again
+  under the same name starts with what the name has used in the current
+  day and hour, so creating it again never resets a budget.
 - `GET /whoami` shows the limits, what is used and when each resets.
 
 **Tokens for sub-agents.** A client with `delegation: true` may mint
@@ -1164,7 +1168,9 @@ could at once (most sagas end within the request):
   count, and its first send is not a resend); past that, or if a resend is refused on a version (which may be
   about what an earlier send wrote), the saga is `stuck` with
   `stuckReason: "in_doubt"` and an operator decides. A transfer has no
-  such limit: a ledger keeps every transfer id. Other failures are
+  such limit: a ledger keeps every transfer id. A step whose keys cannot
+  be read yet was not sent: it stays `pending` with the reason in its
+  `error`, read again every 30 seconds until the saga's deadline. Other failures are
   retried with backoff (2 seconds, doubling to 5 minutes), by the
   coordinator's alarm, without the agent. So a saga's timeline is: going
   forward until its `ttlSeconds`, then compensating; a key-value step in

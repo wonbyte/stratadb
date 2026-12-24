@@ -166,6 +166,11 @@ async function route(ctx: RequestContext): Promise<Response> {
   const beforeLookup =
     edge && recentlyThrottled(ctx.request)
       ? async () => {
+          if (counted) {
+            // One request, one count: a minted token's lookup is followed
+            // by its client's.
+            return;
+          }
           counted = true;
           await enforceRateLimit(
             ctx.request,

@@ -285,6 +285,29 @@ describe("staging", () => {
     expect((await other.json<ErrorBody>()).error).toBe("idempotency_conflict");
   });
 
+  it("keeps two clients' change sets under one Idempotency-Key apart", async () => {
+    const key = unique("shared");
+    const [one, two] = [await createClient(), await createClient()];
+    const bodyOf = (value: string) => ({
+      writes: [{ key: `{${unique("r")}}:k`, value }],
+    });
+    const [first, second] = [bodyOf("1"), bodyOf("2")];
+    const a = await staged(first, { key, token: one.token });
+    const b = await staged(second, { key, token: two.token });
+    expect(b.id).not.toBe(a.id);
+    for (const [client, body, id] of [
+      [one, first, a.id],
+      [two, second, b.id],
+    ] as const) {
+      const again = await propose(body, { key, token: client.token });
+      expect(again.headers.get("idempotent-replayed")).toBe("true");
+      expect((await again.json<Changeset>()).id).toBe(id);
+      const other = await propose(bodyOf("3"), { key, token: client.token });
+      expect(other.status).toBe(409);
+      await other.body?.cancel();
+    }
+  });
+
   it("validates the request before reaching a coordinator", async () => {
     const key = `{${unique("v")}}:k`;
     const cases: [object, Record<string, string>][] = [

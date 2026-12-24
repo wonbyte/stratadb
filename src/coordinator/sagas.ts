@@ -81,7 +81,7 @@ import { startedBy } from "../core/credentials";
 import { sha256Hex } from "../core/digest";
 import { errorFields, log, logRef } from "../core/log";
 import { budgetStub } from "../cluster/residency";
-import type { KvRead, KvWrite } from "../kv/kv";
+import type { KvItem, KvRead, KvWrite } from "../kv/kv";
 import { credentialStanding, type CredentialStanding } from "./gate";
 import {
   MAX_OPEN_SAGAS_PER_CLIENT,
@@ -106,7 +106,7 @@ import {
   failureOf,
   actionKeys,
 } from "./saga-store";
-import { SagaSends } from "./saga-sends";
+import { SagaSends, unplanned, type Unplanned } from "./saga-sends";
 
 export {
   DEFAULT_SAGA_TTL_SECONDS,
@@ -440,8 +440,8 @@ export class SagaEngine extends SagaSends {
         }
       }
     } catch (error) {
-      // A storage failure, or a read of the plan's keys that failed: the
-      // alarm, due already, carries on (and counts no attempt for it).
+      // A storage failure: the alarm, due already, carries on (and counts
+      // no attempt for it).
       log("warn", "saga left to the recovery alarm", {
         requestId,
         sagaRef: logRef(id),
@@ -565,6 +565,18 @@ export class SagaEngine extends SagaSends {
       case "unknown":
         this.retryLater(row, current.idx, outcome.failure, "error");
         return "wait";
+      case "unread":
+        // Nothing sent, so nothing in doubt: no attempt is counted, which
+        // could end in stuck. The lease has the alarm read again, until
+        // the deadline, which compensates.
+        this.sql.exec(
+          `UPDATE saga_steps SET error = ?
+           WHERE saga_id = ? AND idx = ? AND state = 'pending'`,
+          JSON.stringify(outcome.failure),
+          row.id,
+          current.idx,
+        );
+        return "wait";
       case "in_doubt":
         this.stick(row, current.idx, outcome.failure, "error", "in_doubt");
         return "wait";
@@ -655,7 +667,7 @@ export class SagaEngine extends SagaSends {
     step: Step,
     steps: readonly Step[],
     requestId: string,
-  ): Promise<Outcome> {
+  ): Promise<Outcome | Unplanned> {
     let sent = step.sent;
     // Sent before, with no answer: what comes back now may be about an
     // earlier attempt that landed.
@@ -665,7 +677,7 @@ export class SagaEngine extends SagaSends {
     }
     if (step.state === "pending" || sent === null) {
       const planned = await this.plan(row, step, steps);
-      if (planned.kind === "failed") {
+      if ("failure" in planned) {
         return planned;
       }
       sent = planned;
@@ -726,13 +738,15 @@ export class SagaEngine extends SagaSends {
    * Plans a pending step: for a key-value step, its conditions resolved
    * (read your step), its keys read (a condition that no longer holds
    * fails it), and for a derived compensation the values it overwrites
-   * kept and every written key conditioned on the version read.
+   * kept and every written key conditioned on the version read. Keys
+   * that cannot be read leave the step pending, or fail it when the
+   * refusal is final (`unplanned`).
    */
   private async plan(
     row: SagaRow,
     step: Step,
     steps: readonly Step[],
-  ): Promise<Sent | { readonly kind: "failed"; readonly failure: Failure }> {
+  ): Promise<Sent | Unplanned> {
     const action = step.action;
     if (action.kind === "transfer") {
       return {
@@ -749,7 +763,18 @@ export class SagaEngine extends SagaSends {
       return { kind: "failed", failure: failureOf(error) };
     }
     const restore = step.compensation.kind === "restore";
-    const items = await this.readItems(actionKeys(action));
+    let items: Map<string, KvItem>;
+    try {
+      items = await this.readItems(actionKeys(action));
+    } catch (error) {
+      const index: number = step.idx;
+      log("warn", "saga step could not read its keys", {
+        sagaRef: logRef(row.id),
+        step: index,
+        ...errorFields(error),
+      });
+      return unplanned(error);
+    }
     for (const read of conditions) {
       const now = items.get(read.key)?.version ?? null;
       if (now !== read.version) {

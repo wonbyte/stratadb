@@ -387,10 +387,12 @@ function changeset() {
 const { html, headers } = await buildConsole();
 /** Every request the page made: method, path, authorization, body. */
 const seen = [];
+/** While set, an answer to a write waits for it. @type {Promise<void> | null} */
+let writesHeld = null;
 const server = createServer((request, response) => {
   let body = "";
   request.on("data", (chunk) => (body += chunk));
-  request.on("end", () => {
+  request.on("end", async () => {
     const path = request.url ?? "";
     if (path === "/admin/console") {
       response.writeHead(200, headers);
@@ -407,6 +409,9 @@ const server = createServer((request, response) => {
       path === "/health" || request.headers.authorization === `Bearer ${TOKEN}`
         ? answer(request.method, path)
         : [401, { error: "unauthorized", reason: "no token" }];
+    if (request.method !== "GET") {
+      await writesHeld;
+    }
     response.writeHead(status, { "content-type": "application/json" });
     response.end(JSON.stringify(json));
   });
@@ -693,6 +698,30 @@ try {
     await page.click("#confirm-cancel");
     await page.waitForFunction(() => !document.querySelector("#confirm").open);
     assert.ok(seen.slice(before).every((request) => request.method === "GET"));
+  });
+
+  await check("a late answer is not shown as the next request's", async () => {
+    let release = () => {};
+    writesHeld = new Promise((resolve) => (release = resolve));
+    const reject = `${PANEL.approvals} button:text('Reject…')`;
+    await page.click(reject);
+    await page.click("#confirm-send");
+    assert.equal(await page.innerText("#confirm-cancel"), "Close");
+    await page.click("#confirm-cancel");
+    await page.waitForFunction(() => !document.querySelector("#confirm").open);
+    await page.click(`${PANEL.approvals} button:text('Approve…')`);
+    await page.waitForSelector("#confirm[open]");
+    release();
+    writesHeld = null;
+    await page.waitForFunction(() =>
+      document
+        .querySelector("#status")
+        ?.textContent?.startsWith("POST /admin/approvals/ap_1_xyz/reject"),
+    );
+    assert.equal(await page.isHidden("#confirm-answer"), true);
+    assert.equal(await page.isEnabled("#confirm-send"), true);
+    await page.click("#confirm-cancel");
+    await page.waitForFunction(() => !document.querySelector("#confirm").open);
   });
 
   // Reviews: the change set open from above, and the transfer.

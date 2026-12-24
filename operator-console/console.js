@@ -364,6 +364,8 @@
   const dialogAnswer = byId("confirm-answer");
   /** @type {(() => Promise<void>) | null} */
   let pending = null;
+  /** Which confirmation the dialog shows: an answer is shown only in its own. */
+  let shown = 0;
 
   /**
    * Shows the exact request and sends it only on "Send".
@@ -384,8 +386,12 @@
     dialogSend.disabled = false;
     dialogSend.classList.remove("hidden");
     dialogCancel.textContent = "Cancel";
+    shown += 1;
+    const mine = shown;
     pending = async () => {
       dialogSend.disabled = true;
+      // Sent: closing the dialog no longer cancels it.
+      dialogCancel.textContent = "Close";
       let text;
       try {
         const answer = await send(request);
@@ -393,13 +399,22 @@
       } catch (error) {
         text = `Not sent or no answer: ${error instanceof Error ? error.message : "error"}`;
       }
-      dialogAnswer.textContent = text;
-      dialogAnswer.classList.remove("hidden");
-      dialogSend.classList.add("hidden");
-      dialogCancel.textContent = "Close";
+      const inDialog = mine === shown && dialog.open;
+      if (inDialog) {
+        dialogAnswer.classList.remove("hidden");
+        dialogAnswer.textContent = text;
+        // Before Send, which may have the focus, goes.
+        dialogCancel.focus();
+        dialogSend.classList.add("hidden");
+      }
       // The open view again, but not lists it already holds (the
       // clients): an action costs its request and the view's own reads.
-      void refresh(true);
+      await refresh(true);
+      if (!inDialog && token !== null) {
+        // Closed meanwhile, and maybe open on another request: this
+        // answer must not read as that one's, nor be lost.
+        status(`${request.method} ${request.path} answered: ${text}`);
+      }
     };
     dialog.showModal();
   }
@@ -1237,7 +1252,9 @@
   function show(view) {
     current = view;
     for (const tab of document.querySelectorAll("#tabs button")) {
-      tab.classList.toggle("active", tab.getAttribute("data-tab") === view);
+      const active = tab.getAttribute("data-tab") === view;
+      tab.classList.toggle("active", active);
+      tab.ariaCurrent = active ? "page" : null;
     }
     for (const name of Object.keys(VIEWS)) {
       byId(`view-${name}`).classList.toggle("hidden", name !== view);

@@ -19,6 +19,7 @@ import {
 } from "../../src/core/credentials";
 import {
   MAX_OPEN_SAGAS_PER_CLIENT,
+  MAX_SAGA_ATTEMPTS,
   SAGA_RESEND_LIMIT_MS,
   SAGA_RETENTION_MS,
   SagaEngine,
@@ -39,7 +40,7 @@ import type { Result } from "../../src/core/errors";
 import type { KvTxnOutcome } from "../../src/coordinator/kv-commits";
 import { liveGrant } from "../support/client-records";
 import { logRef } from "../../src/core/log";
-import { call, unique } from "../support/helpers";
+import { call, envWith, unique } from "../support/helpers";
 
 /** Fault rates a test changes as it goes. */
 interface Rates {
@@ -682,6 +683,62 @@ describe("a step held before it was ever sent", () => {
       stuckReason: null,
     });
     expect((await read(key))?.value).toBe("mine");
+  });
+});
+
+describe("a step whose keys cannot be read", () => {
+  /** The environment with shards that only answer `readKeys`, with `answer`. */
+  function readsAnswer(answer: () => Promise<unknown>): Cloudflare.Env {
+    return envWith({ SHARD: { getByName: () => ({ readKeys: answer }) } });
+  }
+
+  const refuse = (code: string) => () =>
+    Promise.resolve({ ok: false, error: { code, reason: "by the test" } });
+
+  it("stays pending and says why, never stuck, and runs once they can be", async () => {
+    const key = `{${unique("unread")}}:k`;
+    const id = await withEngine(
+      readsAnswer(refuse("unavailable")),
+      async (engine) => {
+        const started = engine.submit(
+          submission([kvStep([{ key, value: "v" }])]),
+          "test",
+        );
+        for (let run = 0; run < MAX_SAGA_ATTEMPTS + 1; run++) {
+          // semguard: -typescript/no-await-in-loop -- one run after the other, as the alarm's are
+          await engine.drive(started.id, "test");
+        }
+        return started.id;
+      },
+    );
+    const waiting = await view(id);
+    expect(waiting).toMatchObject({ state: "running", attempts: 0 });
+    expect(waiting.steps[0]).toMatchObject({
+      state: "pending",
+      error: { code: "unavailable" },
+    });
+    await withEngine(env, (engine) => engine.drive(id, "recovery"));
+    const ended = await view(id);
+    expect(ended.state).toBe("completed");
+    expect(ended.steps[0]?.error).toBeUndefined();
+  });
+
+  it("fails at once, and the saga compensates, when the refusal is final", async () => {
+    const id = await withEngine(
+      readsAnswer(refuse("keys_not_colocated")),
+      async (engine) => {
+        const started = engine.submit(
+          submission([kvStep([{ key: `{${unique("no")}}:k`, value: "v" }])]),
+          "test",
+        );
+        await engine.drive(started.id, "test");
+        return started.id;
+      },
+    );
+    expect(await view(id)).toMatchObject({
+      state: "compensated",
+      failure: { step: 0, code: "keys_not_colocated" },
+    });
   });
 });
 

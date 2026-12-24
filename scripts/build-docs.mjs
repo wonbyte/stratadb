@@ -25,6 +25,7 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -682,6 +683,20 @@ h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor { opacity
 }
 `;
 
+// The directory is replaced whole: only one an earlier build wrote (or an
+// empty or new one), never `docs` or the repository by a mistyped argument.
+if (
+  existsSync(OUT) &&
+  readdirSync(OUT).length > 0 &&
+  !["style.css", "llms.txt", "index.html"].every((file) =>
+    existsSync(join(OUT, file)),
+  )
+) {
+  console.error(
+    `docs: ${OUT} is not a site this script built; it would be deleted. Name another directory, or empty it first.`,
+  );
+  process.exit(1);
+}
 rmSync(OUT, { recursive: true, force: true });
 mkdirSync(OUT, { recursive: true });
 cpSync(join(ROOT, "docs/assets"), join(OUT, "assets"), { recursive: true });

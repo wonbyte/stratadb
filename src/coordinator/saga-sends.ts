@@ -49,6 +49,26 @@ const KV_DEFINITE: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   "lease_lost",
 ]);
 
+/** A step that cannot be planned now, or ever: nothing of it was sent. */
+export interface Unplanned {
+  readonly kind: "failed" | "unread";
+  readonly failure: Failure;
+}
+
+/**
+ * What a failed read of a step's keys makes of the step: failed when no
+ * later read could answer otherwise, else unread, to be read again.
+ */
+export function unplanned(error: unknown): Unplanned {
+  return {
+    kind:
+      error instanceof DomainError && KV_DEFINITE.has(error.code)
+        ? "failed"
+        : "unread",
+    failure: failureOf(error),
+  };
+}
+
 /** Refusals after which a transfer certainly moved nothing. */
 const TRANSFER_DEFINITE: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   "invalid_request",

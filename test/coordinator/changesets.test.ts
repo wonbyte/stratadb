@@ -483,9 +483,20 @@ describe("a branch discard's reservation", () => {
     const staged = await stub.proposeChangeset(proposal("other", key));
     expect(staged.ok).toBe(true);
     // Another client's change set under the key: this client's proposal
-    // could never stage or replay it, so its branch may go.
+    // never replays it, so its branch may go.
     expect(await stub.reserveBranchDiscard(key, "mine")).toBe(true);
     expect(await stub.reserveBranchDiscard(key, "other")).toBe(false);
+  });
+
+  it("is refused over a change set staged beside another client's", async () => {
+    const key = unique("rsv-both");
+    const stub = coordinatorFor(env, key);
+    for (const client of ["other", "mine"]) {
+      // semguard: -typescript/no-await-in-loop -- the second finds the key taken
+      const staged = await stub.proposeChangeset(proposal(client, key));
+      expect(staged.ok).toBe(true);
+    }
+    expect(await stub.reserveBranchDiscard(key, "mine")).toBe(false);
   });
 
   it("holds the key: a proposal under it afterwards stages nothing", async () => {
