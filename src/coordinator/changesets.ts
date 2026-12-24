@@ -465,6 +465,17 @@ export function changesetCommitKey(id: string): string {
 }
 
 /**
+ * The key a change set is stored under when another client's holds its
+ * Idempotency-Key: clients without key prefixes send theirs as they are
+ * (worker/scope.ts storedIdempotencyKey), and the column is unique across
+ * clients. No client can send a key starting with "@". The plain key is
+ * used whenever it is free, and is where code from before looks.
+ */
+function ownKey(client: string, idempotencyKey: string): string {
+  return `@@client:${client}:${idempotencyKey}`;
+}
+
+/**
  * The change sets of one coordinator object. Storage is synchronous;
  * `apply` and `recover` call the shards (or, for a commit across slots,
  * `runKv`, this object's own multi-slot engine).
@@ -503,17 +514,21 @@ export class ChangesetEngine {
   ): Result<{ changeset: ChangesetView; replayed: boolean }> {
     return capture(() =>
       this.storage.transactionSync(() => {
-        const existing =
-          this.sql
-            .exec<ChangesetRow>(
-              `SELECT * FROM changesets WHERE idempotency_key = ?`,
-              proposal.idempotencyKey,
-            )
-            .toArray()[0] ?? null;
-        if (existing !== null) {
+        const own = ownKey(proposal.client, proposal.idempotencyKey);
+        const stored = this.sql
+          .exec<ChangesetRow>(
+            `SELECT * FROM changesets WHERE idempotency_key IN (?, ?)
+             ORDER BY client = ? DESC`,
+            proposal.idempotencyKey,
+            own,
+            proposal.client,
+          )
+          .toArray();
+        // This client's own first, if it staged one.
+        const [existing] = stored;
+        if (existing?.client === proposal.client) {
           if (
             existing.fingerprint !== proposal.fingerprint ||
-            existing.client !== proposal.client ||
             // An earlier client of the name staged it: not this one's.
             !startedBy(existing.credential, callerOf(proposal.credential))
           ) {
@@ -561,7 +576,8 @@ export class ChangesetEngine {
            VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
           id,
           proposal.client,
-          proposal.idempotencyKey,
+          // Taken, by another client's: kept beside it.
+          stored.length > 0 ? own : proposal.idempotencyKey,
           proposal.fingerprint,
           now,
           expiresAt,
@@ -599,7 +615,7 @@ export class ChangesetEngine {
    * held for DISCARD_HOLD_MS so that `propose` refuses it, and a
    * proposal still in flight can no longer stage. Repeating it answers
    * the same. Another client's change set under the key does not count:
-   * this client's proposal could never replay it; nor, with `caller`,
+   * this client's proposal never replays it; nor, with `caller`,
    * does one an earlier client of the name staged. Nor, with `branch`,
    * does one proposed from elsewhere (POST /changesets, or another
    * branch, by where it was proposed from), which the client staged under a key it used
@@ -622,8 +638,9 @@ export class ChangesetEngine {
       );
       const staged = this.sql
         .exec<{ proposed_from: string | null; credential: string | null }>(
-          "SELECT proposed_from, credential FROM changesets WHERE idempotency_key = ? AND client = ?",
+          "SELECT proposed_from, credential FROM changesets WHERE idempotency_key IN (?, ?) AND client = ?",
           idempotencyKey,
+          ownKey(client, idempotencyKey),
           client,
         )
         .toArray()

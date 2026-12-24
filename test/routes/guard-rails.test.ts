@@ -26,6 +26,7 @@ import {
 import { clearClientCache, clientOfToken } from "../../src/worker/clients";
 import { DomainError } from "../../src/core/errors";
 import { clearSuspensionCache } from "../../src/worker/gate";
+import { clearThrottled } from "../../src/worker/rate-limit";
 import {
   fetchThrough,
   losingFirstCoordinatorAnswer,
@@ -821,6 +822,34 @@ describe("budgets", () => {
       },
     );
   });
+
+  it("keeps the count when the client is deleted and created again", async () => {
+    const policy = { budget: { writesPerHour: 1 } };
+    const agent = await createClient(policy);
+    const write = async (token: string): Promise<number> => {
+      const response = await callAnonymous(`/kv/${unique("again")}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${token}` },
+        body: "v",
+      });
+      await response.body?.cancel();
+      return response.status;
+    };
+    expect(await write(agent.token)).toBe(201);
+    const deleted = await call(`/admin/clients/${agent.name}`, {
+      method: "DELETE",
+    });
+    expect(deleted.status).toBeLessThan(300);
+    await deleted.body?.cancel();
+    clearClientCache();
+    const made = await callJson("POST", "/admin/clients", {
+      name: agent.name,
+      policy,
+    });
+    expect(made.status).toBe(201);
+    const { token } = await made.json<{ token: string }>();
+    expect(await write(token)).toBe(429);
+  });
 });
 
 interface Minted {
@@ -909,6 +938,39 @@ describe("tokens for sub-agents", () => {
     await after.body?.cancel();
     const again = await as(parent.token, "DELETE", `/tokens/${minted.id}`);
     expect(again.status).toBe(204);
+  });
+
+  it("counts one request once against a throttled address, though it looks up two records", async () => {
+    const parent = await createClient(DELEGATING);
+    const response = await mint(parent.token, {});
+    expect(response.status).toBe(201);
+    const minted = await response.json<Minted>();
+    let counted = 0;
+    let allow = false;
+    const limited = envWith({
+      RATE_LIMITER: {
+        limit: ({ key }: { key: string }) => {
+          counted += key.startsWith("client:") ? 0 : 1;
+          return Promise.resolve({ success: allow });
+        },
+      },
+    });
+    const ask = async (token: string): Promise<number> => {
+      const answer = await fetchThrough(limited, token, "/whoami", {
+        headers: { "cf-connecting-ip": "203.0.113.77" },
+      });
+      await answer.body?.cancel();
+      return answer.status;
+    };
+    clearThrottled();
+    // A refused guess puts the address over its limit.
+    expect(await ask("not-a-token")).toBe(429);
+    clearChildCache();
+    clearClientCache();
+    counted = 0;
+    allow = true;
+    expect(await ask(minted.token)).toBe(200);
+    expect(counted).toBe(1);
   });
 
   it("keeps a live minted token's record however many made-up ones are sent", async () => {

@@ -10,6 +10,21 @@ changes.
 
 ### Unreleased
 
+- Change sets: an `Idempotency-Key` is now each client's own. Two clients
+  without key prefixes that used the same key met a 409
+  `idempotency_conflict`; both are staged now. No migration.
+- Sagas: a step whose keys cannot be read says why in its `error`, and
+  one refused for good fails at once and the saga compensates. Before,
+  both were read again every 30 seconds until the saga's deadline, and
+  nothing showed why.
+- A request with a minted token, from an address over its limit for
+  failed authentications, counts once against that limit, not twice.
+- Operator console: an answer that arrives after its dialog was closed no
+  longer shows in the next request's dialog, where it hid Send and read
+  as that request's answer; the status line says it instead. Once a
+  request is sent, Cancel reads Close.
+- Docs: a client's budget counters go by its name, so deleting and
+  creating it again does not reset them (no change in behavior).
 - Checks: every spec in `specs/` but one now has invariants proved by
   induction, not only searched at a small size (`proved`): among them
   transfers for any number of attempts and messages, and the change
