@@ -3,36 +3,19 @@
 A typed client for [stratadb](../README.md): key-value, transactions and
 the ledger, with retries that never apply a write twice.
 
-- **One file, no dependencies.** Plain `fetch`, so it runs in Workers,
-  Node 20+, Deno and Bun. Server-side only: a token in a browser is a
-  token for everyone, and stratadb sends no CORS headers.
-- **Safe retries.** Every key-value write, commit and transfer carries an
-  idempotency key (yours, or a fresh one per call, made before the first
-  attempt); opening an account needs none, as opening it again returns
-  it. After a `503`, a `429`, a dropped connection (before or during the
-  answer's body) or an attempt that took too long, the client waits (full-jitter backoff, at least the server's
-  `Retry-After`) and sends the same request again with the same key, so
-  the write is applied at most once and the retry reports what happened.
-  Making a branch carries one too; minting a token is never retried (a
-  second attempt would mint a second token).
-- **Typed errors.** Anything else throws a `StrataError` carrying the
-  status, the machine-readable `code`, the `reason` and the `requestId`,
-  including a request that got no answer (status 0, code `network` or
-  `timeout`), an answer whose body broke off or stalled (its status, code
-  `network` or `timeout`), a success whose body is not JSON, a redirect
-  or an answer larger than `MAX_RESPONSE_BYTES` (code `bad_response`,
-  never retried) and a request the client could not build, such as a
-  header value with a newline or a key, prefix or string value with a
-  lone UTF-16 surrogate
-  (status 0, code `invalid_request`, never sent). Such an error names the
-  input it refuses, never its value, and a `network` error names the
-  platform's error by its name alone (its message can quote the URL, a
-  key): no token, key, idempotency key or URL password ends up in your
-  logs through one.
-- **Never redirected.** A redirect is not followed (it would take the
-  token and a write's body elsewhere): it is a `bad_response` error.
+- **One file, no dependencies.** It runs in Workers, Node 20+, Deno and
+  Bun. Server-side only: a token in a browser is a token for everyone.
+- **Safe retries.** Every write carries an idempotency key, so a retry
+  never applies it twice ([details](#retries)).
+- **Typed errors.** Anything but success throws a `StrataError` with a
+  `code` to branch on, `retryable` and a `hint` ([details](#errors)).
 - **Cancellable.** Every key-value, transaction and ledger call takes a
-  `signal`.
+  `signal`, and every attempt has a time limit.
+
+Jump to: [key-value](#key-value) · [transactions](#transactions) ·
+[ledger](#ledger) · [errors](#errors) · [AI agents](#for-ai-agents) ·
+[recipes](#recipes) · [options](#options) ·
+[server compatibility](#server-compatibility)
 
 ## Install
 
@@ -41,10 +24,6 @@ npm install @wonbyte/stratadb-client
 ```
 
 Or copy `src/index.ts` into your app: it has no dependencies.
-
-To release a new version, bump `version` in `package.json` and merge it
-to main; the Client workflow (`.github/workflows/client.yml`) checks,
-builds and publishes it to npm, with provenance.
 
 ## Use
 
@@ -129,6 +108,21 @@ const alice = await db.ledger.account("alice"); // { balance: 500, ... }
 const page = await db.ledger.entries("alice", { limit: 50 });
 ```
 
+### Retries
+
+After a `503`, a `429`, a dropped connection (before or during the
+answer's body) or an attempt that took too long, the client waits
+(full-jitter backoff, at least the server's `Retry-After`) and sends the
+same request again.
+
+- Key-value writes, commits, transfers and new branches carry an
+  idempotency key: yours, or a fresh one per call, made before the first
+  attempt. The write is applied at most once, and the retry reports what
+  happened.
+- Opening an account needs no key: opening it again returns it.
+- Minting a token is never retried: a second attempt would mint a second
+  token.
+
 ### Errors
 
 ```ts
@@ -141,6 +135,21 @@ try {
   throw error;
 }
 ```
+
+A `StrataError` carries the `status`, the machine-readable `code`, the
+`reason` and the `requestId`. These codes are for failures without a
+normal error answer:
+
+| `code`               | When                                                                                                  | `status`           |
+| -------------------- | ----------------------------------------------------------------------------------------------------- | ------------------ |
+| `network`, `timeout` | No answer, or one whose body broke off or stalled                                                     | 0, or the answer's |
+| `bad_response`       | A success that is not JSON, a redirect, or an answer over `MAX_RESPONSE_BYTES`; never retried         | the answer's       |
+| `invalid_request`    | The client could not build the request (a newline in a header, a lone surrogate in a key); never sent | 0                  |
+
+A redirect is never followed: it would take the token, and a write's
+body, elsewhere. No error quotes a token, key, idempotency key or URL
+password, so logging one is safe: it names the input it refuses, never
+its value.
 
 A `StrataError` with `outcomeUnknown` true means the write may or may
 not have been applied: send it again with the same `idempotencyKey` to
