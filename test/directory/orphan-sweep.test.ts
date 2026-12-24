@@ -45,7 +45,7 @@ import {
   unique,
   uniqueOnShard as uniqueOn,
 } from "../support/helpers";
-import { runtimeNow } from "../support/clock";
+import { alarmRunByHand, runtimeNow } from "../support/clock";
 
 const HOUR_MS = 60 * 60 * 1_000;
 
@@ -173,7 +173,7 @@ async function newObject(before: readonly string[]): Promise<string> {
 async function emptyTrash(shard: string): Promise<void> {
   await runInDurableObject(shardStub(shard), async (_i: Shard, state) => {
     state.storage.sql.exec("UPDATE blob_trash SET delete_after = 0");
-    await state.storage.setAlarm(runtimeNow());
+    await state.storage.setAlarm(alarmRunByHand());
   });
   await runDurableObjectAlarm(shardStub(shard));
 }
@@ -373,7 +373,7 @@ describe("the orphan sweep", () => {
     await runInDurableObject(owner, async (instance: Shard, state) => {
       // As if the wait were over.
       instance["blobRetryAt"] = 0;
-      await state.storage.setAlarm(runtimeNow());
+      await state.storage.setAlarm(alarmRunByHand());
     });
     await runDurableObjectAlarm(owner);
     await runInDurableObject(owner, (_i: Shard, state) => {

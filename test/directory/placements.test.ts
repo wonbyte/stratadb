@@ -47,7 +47,7 @@ import {
   isLinearizable,
   type Operation,
 } from "../support/linearizability";
-import { runtimeNow } from "../support/clock";
+import { alarmRunByHand, runtimeNow } from "../support/clock";
 import {
   clearSuspensionCache,
   rememberFreeForTests,
@@ -473,7 +473,7 @@ describe("a placed prefix", () => {
         blob,
       );
       instance["blobRetryAt"] = 0;
-      await state.storage.setAlarm(runtimeNow());
+      await state.storage.setAlarm(alarmRunByHand());
     });
     await runDurableObjectAlarm(trash);
     const left = await runInDurableObject(trash, (_instance: Shard, state) =>

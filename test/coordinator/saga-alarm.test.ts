@@ -21,7 +21,7 @@ import {
   type SagaStepPlan,
   type SagaSubmission,
 } from "../../src/coordinator/sagas";
-import { runtimeNow } from "../support/clock";
+import { alarmRunByHand, runtimeNow } from "../support/clock";
 import { call, callJson, unique, uniqueOnShard } from "../support/helpers";
 
 function kvStep(keys: readonly string[]): SagaStepPlan {
@@ -119,7 +119,7 @@ describe("the sagas' tables", () => {
     await moved.body?.cancel();
     const pool = coordinatorStub(env, coordinatorName(transferId));
     await runInDurableObject(pool, (_instance, state) =>
-      state.storage.setAlarm(runtimeNow()),
+      state.storage.setAlarm(alarmRunByHand()),
     );
     expect(await runDurableObjectAlarm(pool)).toBe(true);
     const listed = await call("/admin/sagas");

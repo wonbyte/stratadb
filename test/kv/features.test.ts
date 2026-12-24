@@ -35,7 +35,7 @@ import {
   uniqueOnShard as uniqueOn,
   type ErrorBody,
 } from "../support/helpers";
-import { runtimeNow, instantBetween } from "../support/clock";
+import { alarmRunByHand, runtimeNow, instantBetween } from "../support/clock";
 
 beforeEach(async () => {
   await resetCluster();
@@ -121,7 +121,7 @@ describe("expiring keys", () => {
     await age(key, VERSION_RETENTION_MS + 10_000);
     const owner = shardStub(initialOwner(key));
     await runInDurableObject(owner, async (_instance: Shard, state) => {
-      await state.storage.setAlarm(runtimeNow());
+      await state.storage.setAlarm(alarmRunByHand());
     });
     await runDurableObjectAlarm(owner);
     const rows = await runInDurableObject(
@@ -285,7 +285,7 @@ describe("large values", () => {
 
     await runInDurableObject(owner, async (_i: Shard, state) => {
       state.storage.sql.exec("UPDATE blob_trash SET delete_after = 0");
-      await state.storage.setAlarm(runtimeNow());
+      await state.storage.setAlarm(alarmRunByHand());
     });
     await runDurableObjectAlarm(owner);
     expect(await blobObjects()).toHaveLength(0);
@@ -330,7 +330,7 @@ describe("large values", () => {
         state.storage.sql.exec("SELECT blob FROM blob_trash").toArray(),
       ).toHaveLength(2);
       state.storage.sql.exec("UPDATE blob_trash SET delete_after = 0");
-      await state.storage.setAlarm(runtimeNow());
+      await state.storage.setAlarm(alarmRunByHand());
     });
     await runDurableObjectAlarm(old);
     // The copy's value is intact; the one nobody holds is gone.

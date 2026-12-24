@@ -43,7 +43,7 @@ import {
   unassignedShard,
   unique,
 } from "../support/helpers";
-import { runtimeNow, instantBetween } from "../support/clock";
+import { alarmRunByHand, runtimeNow, instantBetween } from "../support/clock";
 
 type ShardStub = DurableObjectStub<Shard>;
 
@@ -1186,7 +1186,7 @@ describe("restore safety", () => {
 
     await runInDurableObject(copy, async (_instance: Shard, state) => {
       await state.storage.sql.exec("UPDATE holds SET check_at = 0");
-      await state.storage.setAlarm(runtimeNow());
+      await state.storage.setAlarm(alarmRunByHand());
     });
     await runDurableObjectAlarm(copy);
     expect((await copy.auditLedger()).pendingHolds).toBe(1);

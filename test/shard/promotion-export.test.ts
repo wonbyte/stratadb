@@ -23,7 +23,7 @@ import {
   unique,
   uniqueOnShard,
 } from "../support/helpers";
-import { runtimeNow } from "../support/clock";
+import { alarmRunByHand, runtimeNow } from "../support/clock";
 
 function valueOf<T>(result: Result<T>): T {
   if (!result.ok) {
@@ -54,7 +54,7 @@ async function bind(name: string, stream: Stream): Promise<void> {
 async function alarm(name: string): Promise<void> {
   const stub = shardStub(name);
   await runInDurableObject(stub, (_instance: Shard, state) =>
-    state.storage.setAlarm(runtimeNow()),
+    state.storage.setAlarm(alarmRunByHand()),
   );
   await runDurableObjectAlarm(stub);
 }
