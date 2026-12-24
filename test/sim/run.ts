@@ -3021,9 +3021,10 @@ function classify(
     return "retry";
   }
   const code = codeOf(answer);
-  if (unknownBefore && GUARD_CODES.has(code)) {
+  if (unknownBefore && (GUARD_CODES.has(code) || code === "schema_violation")) {
     // Refused before it was routed, after an earlier attempt that may
-    // have landed: the outcome is still unknown.
+    // have landed (one that met a location without the schema yet, say):
+    // the outcome is still unknown.
     return "stop";
   }
   return "failed";
