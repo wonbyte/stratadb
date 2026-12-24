@@ -1271,6 +1271,8 @@ interface Send {
   /** Statuses returned to the caller instead of thrown. */
   readonly accept?: readonly number[];
   readonly signal?: AbortSignal | undefined;
+  /** The route takes no token: none is sent. */
+  readonly anonymous?: boolean;
   /**
    * How long the server may hold the answer back, in seconds (a long
    * poll's `wait`): each attempt's time limit is `timeoutMs` plus this, so
@@ -1443,10 +1445,17 @@ export class Strata {
     return json<SearchAnswer>(response);
   }
 
-  /** Whether stratadb answers its health check. Never throws. */
+  /**
+   * Whether stratadb answers its health check. Never throws. The route
+   * needs no token, so none is sent: true says nothing about the token.
+   */
   async health(): Promise<boolean> {
     try {
-      const prepared = this.#prepare({ method: "GET", path: "/health" });
+      const prepared = this.#prepare({
+        method: "GET",
+        path: "/health",
+        anonymous: true,
+      });
       const response = await this.#fetch(
         prepared.request(
           AbortSignal.timeout(this.#options.timeoutMs ?? 10_000),
@@ -1802,9 +1811,10 @@ export class Strata {
           url.searchParams.set(name, String(value));
         }
       }
-      const headers = new Headers({
-        authorization: `Bearer ${this.#options.token}`,
-      });
+      const headers = new Headers();
+      if (request.anonymous !== true) {
+        headers.set("authorization", `Bearer ${this.#options.token}`);
+      }
       if (this.#options.caller !== undefined) {
         headers.set("x-stratadb-caller", this.#options.caller);
       }

@@ -41,7 +41,7 @@ jobs:
       fail-fast: false
       matrix:
         # Every file of specs/proofs/ (test/repo/repo-config.test.ts).
-        proof: [cluster-restore, gc-batch, push, transfer]
+        proof: [cluster-restore, gc-batch, push, slot-moves, transfer]
     steps:
       # Pinned to a full commit SHA, as in ci.yml.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

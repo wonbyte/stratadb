@@ -140,15 +140,18 @@ const MOVE_IDS: Bool;
 // newest it accepted for the slot (see the header).
 const FENCING: Bool;
 
-type MoveId = 1..=MOVES;
+// The numbers that MOVES, WRITES and FAULTS bound are plain integers here,
+// their ranges in `numbers_known`, `records_known` and `calls_numbered`: a
+// range in a type is one more thing to prove of every step.
+type MoveId = Int;
 
 // A call's fence: its move, and the rank of its step's state (see rank).
 struct Fence {
     id: MoveId,
-    n: 1..=7,
+    n: Int,
 }
 
-type Ver = 0..=WRITES;
+type Ver = Int;
 
 type SlotSt =
     | Unheld
@@ -187,19 +190,23 @@ type Page =
     | Del
 
 type Call =
-    | BeginImport(Fence)
-    | BeginTracking(Fence)
-    | ExportPage(Fence)
-    | ImportPage(Fence, Page)
-    | BeginExport(Fence)
-    | ExportDelta(Fence)
-    | Activate(Fence)
-    | Release(Fence)
-    | AbortImport(Fence)
-    | AbortExport(Fence)
+    | BeginImport
+    | BeginTracking
+    | ExportPage
+    | ImportPage(Page)
+    | BeginExport
+    | ExportDelta
+    | Activate
+    | Release
+    | AbortImport
+    | AbortExport
 
+// The fence is beside the call, not in each kind of call: a fact about
+// every call's fence is then one the prover can use without looking at
+// what the call is.
 struct Msg {
     to: Shard,
+    f: Fence,
     call: Call,
 }
 
@@ -207,7 +214,7 @@ struct Msg {
 // of the same call (one before a crash, one after) are two messages.
 struct Sent {
     msg: Msg,
-    epoch: 0..=FAULTS,
+    epoch: Int,
 }
 
 type Res =
@@ -245,7 +252,7 @@ type Answer =
 // from, how many of its calls have answered, and the page it read.
 struct Run {
     st: MoveSt,
-    k: 0..=2,
+    k: Int,
     page: Option<Page>,
     skip: Bool,
 }
@@ -255,11 +262,11 @@ struct State {
     // The Directory's map: the owner of the slot.
     owner: Shard,
     mv: Option<Move>,
-    planned: 0..=MOVES,
+    planned: Int,
     run: Option<Run>,
     net: Set<Sent>,
-    writes: 0..=WRITES,
-    faults: 0..=FAULTS,
+    writes: Int,
+    faults: Int,
     // A shard that no longer answers.
     down: Option<Shard>,
     // Not in the code: the latest write, every shard a map ever named (a
@@ -315,29 +322,29 @@ fn call_of(m: Move, r: Run) -> Msg {
     let f = Fence { id: m.id, n: rank(r.st) };
     match r.st {
         Pending => if r.k == 0 {
-            Msg { to: m.to, call: BeginImport(f) }
+            Msg { to: m.to, f, call: BeginImport }
         } else {
-            Msg { to: m.from, call: BeginTracking(f) }
+            Msg { to: m.from, f, call: BeginTracking }
         },
         Live => if r.k == 0 {
-            Msg { to: m.from, call: ExportPage(f) }
+            Msg { to: m.from, f, call: ExportPage }
         } else {
-            Msg { to: m.to, call: ImportPage(f, page) }
+            Msg { to: m.to, f, call: ImportPage(page) }
         },
-        Freezing => Msg { to: m.from, call: BeginExport(f) },
+        Freezing => Msg { to: m.from, f, call: BeginExport },
         Frozen => if r.k == 0 {
-            Msg { to: m.from, call: ExportDelta(f) }
+            Msg { to: m.from, f, call: ExportDelta }
         } else {
-            Msg { to: m.to, call: ImportPage(f, page) }
+            Msg { to: m.to, f, call: ImportPage(page) }
         },
-        Committed => Msg { to: m.to, call: Activate(f) },
-        Activated => Msg { to: m.from, call: Release(f) },
+        Committed => Msg { to: m.to, f, call: Activate },
+        Activated => Msg { to: m.from, f, call: Release },
         Aborting => if r.skip {
-            Msg { to: m.from, call: AbortExport(f) }
+            Msg { to: m.from, f, call: AbortExport }
         } else if (r.k == 0) == ABORT_TARGET_FIRST {
-            Msg { to: m.to, call: AbortImport(f) }
+            Msg { to: m.to, f, call: AbortImport }
         } else {
-            Msg { to: m.from, call: AbortExport(f) }
+            Msg { to: m.from, f, call: AbortExport }
         },
     }
 }
@@ -646,7 +653,7 @@ fn serves(s: Sh) -> Bool {
 
 fn is_abort_import(c: Call) -> Bool {
     match c {
-        AbortImport(_) => true,
+        AbortImport => true,
         _ => false,
     }
 }
@@ -701,10 +708,10 @@ fn seen(s: Sh, id: MoveId) -> Int {
 // Whether a shard is as the last call of a move leaves it.
 fn done(s: Sh, c: Call) -> Bool {
     match c {
-        Activate(_) => s.slot == Owned,
-        AbortExport(_) => s.slot == Owned,
-        Release(_) => s.slot == Released,
-        AbortImport(_) => (s.slot == Unheld || s.slot == Released) && s.val == None,
+        Activate => s.slot == Owned,
+        AbortExport => s.slot == Owned,
+        Release => s.slot == Released,
+        AbortImport => (s.slot == Unheld || s.slot == Released) && s.val == None,
         _ => false,
     }
 }
@@ -718,21 +725,6 @@ fn delta_page(s: Sh) -> Page {
             Some(v) => Put(v),
             None => Del,
         }
-    }
-}
-
-fn fence_of(c: Call) -> Fence {
-    match c {
-        BeginImport(f) => f,
-        BeginTracking(f) => f,
-        ExportPage(f) => f,
-        ImportPage(f, _) => f,
-        BeginExport(f) => f,
-        ExportDelta(f) => f,
-        Activate(f) => f,
-        Release(f) => f,
-        AbortImport(f) => f,
-        AbortExport(f) => f,
     }
 }
 
@@ -959,8 +951,14 @@ impl State {
         }
     }
 
+    action deliver(self, c: Sent, done: (Sh, Res)) -> State {
+        any answer: Answer {
+            self.answer(c, answer, done)
+        }
+    }
+
     // What becomes of the answer of a call that lands.
-    action deliver(self, c: Sent, answer: Answer, done: (Sh, Res)) -> State {
+    action answer(self, c: Sent, answer: Answer, done: (Sh, Res)) -> State {
         require self.down != Some(c.msg.to);
         let (s2, res) = done;
         let t = self.landed(c, s2);
@@ -1005,88 +1003,98 @@ impl State {
         }
     }
 
-    action deliver_begin_import(self, answer: Answer) -> State {
+    action deliver_begin_import(self) -> State {
         let c = one_of(self.net);
-        require let BeginImport(f) = c.msg.call;
+        require c.msg.call == BeginImport;
+        let f = c.msg.f;
         let s = self.sh[c.msg.to];
-        self.deliver(c, answer, fenced(s, f, begin_import(s, f)))
+        self.deliver(c, fenced(s, f, begin_import(s, f)))
     }
 
-    action deliver_begin_tracking(self, answer: Answer) -> State {
+    action deliver_begin_tracking(self) -> State {
         let c = one_of(self.net);
-        require let BeginTracking(f) = c.msg.call;
+        require c.msg.call == BeginTracking;
+        let f = c.msg.f;
         let s = self.sh[c.msg.to];
-        self.deliver(c, answer, fenced(s, f, begin_tracking(s, f)))
+        self.deliver(c, fenced(s, f, begin_tracking(s, f)))
     }
 
-    action deliver_export_page(self, answer: Answer) -> State {
+    action deliver_export_page(self) -> State {
         let c = one_of(self.net);
-        require let ExportPage(f) = c.msg.call;
+        require c.msg.call == ExportPage;
+        let f = c.msg.f;
         let s = self.sh[c.msg.to];
-        self.deliver(c, answer, fenced_read(s, f, export_page(s, f)))
+        self.deliver(c, fenced_read(s, f, export_page(s, f)))
     }
 
-    action deliver_import_page(self, answer: Answer) -> State {
+    action deliver_import_page(self) -> State {
         let c = one_of(self.net);
-        require let ImportPage(f, p) = c.msg.call;
+        require let ImportPage(p) = c.msg.call;
+        let f = c.msg.f;
         let s = self.sh[c.msg.to];
-        self.deliver(c, answer, fenced(s, f, import_page(s, f, p)))
+        self.deliver(c, fenced(s, f, import_page(s, f, p)))
     }
 
-    action deliver_begin_export(self, answer: Answer) -> State {
+    action deliver_begin_export(self) -> State {
         let c = one_of(self.net);
-        require let BeginExport(f) = c.msg.call;
+        require c.msg.call == BeginExport;
+        let f = c.msg.f;
         let s = self.sh[c.msg.to];
-        self.deliver(c, answer, fenced(s, f, begin_export(s, f)))
+        self.deliver(c, fenced(s, f, begin_export(s, f)))
     }
 
-    action deliver_export_delta(self, answer: Answer) -> State {
+    action deliver_export_delta(self) -> State {
         let c = one_of(self.net);
-        require let ExportDelta(f) = c.msg.call;
+        require c.msg.call == ExportDelta;
+        let f = c.msg.f;
         let s = self.sh[c.msg.to];
-        self.deliver(c, answer, fenced_read(s, f, export_delta(s, f)))
+        self.deliver(c, fenced_read(s, f, export_delta(s, f)))
     }
 
-    action deliver_activate(self, answer: Answer) -> State {
+    action deliver_activate(self) -> State {
         let c = one_of(self.net);
-        require let Activate(f) = c.msg.call;
+        require c.msg.call == Activate;
+        let f = c.msg.f;
         let s = self.sh[c.msg.to];
-        self.deliver(c, answer, fenced(s, f, activate(s, f)))
+        self.deliver(c, fenced(s, f, activate(s, f)))
     }
 
-    action deliver_release(self, answer: Answer) -> State {
+    action deliver_release(self) -> State {
         let c = one_of(self.net);
-        require let Release(f) = c.msg.call;
+        require c.msg.call == Release;
+        let f = c.msg.f;
         let s = self.sh[c.msg.to];
-        self.deliver(c, answer, fenced(s, f, release(s, f)))
+        self.deliver(c, fenced(s, f, release(s, f)))
     }
 
-    action deliver_abort_import(self, answer: Answer) -> State {
+    action deliver_abort_import(self) -> State {
         let c = one_of(self.net);
-        require let AbortImport(f) = c.msg.call;
+        require c.msg.call == AbortImport;
+        let f = c.msg.f;
         let s = self.sh[c.msg.to];
-        self.deliver(c, answer, fenced(s, f, abort_import(s, f)))
+        self.deliver(c, fenced(s, f, abort_import(s, f)))
     }
 
-    action deliver_abort_export(self, answer: Answer) -> State {
+    action deliver_abort_export(self) -> State {
         let c = one_of(self.net);
-        require let AbortExport(f) = c.msg.call;
+        require c.msg.call == AbortExport;
+        let f = c.msg.f;
         let s = self.sh[c.msg.to];
-        self.deliver(c, answer, fenced(s, f, abort_export(s, f)))
+        self.deliver(c, fenced(s, f, abort_export(s, f)))
     }
 
-    action deliver_any(self, answer: Answer) -> State {
+    action deliver_any(self) -> State {
         any {
-            self.deliver_begin_import(answer),
-            self.deliver_begin_tracking(answer),
-            self.deliver_export_page(answer),
-            self.deliver_import_page(answer),
-            self.deliver_begin_export(answer),
-            self.deliver_export_delta(answer),
-            self.deliver_activate(answer),
-            self.deliver_release(answer),
-            self.deliver_abort_import(answer),
-            self.deliver_abort_export(answer),
+            self.deliver_begin_import(),
+            self.deliver_begin_tracking(),
+            self.deliver_export_page(),
+            self.deliver_import_page(),
+            self.deliver_begin_export(),
+            self.deliver_export_delta(),
+            self.deliver_activate(),
+            self.deliver_release(),
+            self.deliver_abort_import(),
+            self.deliver_abort_export(),
         }
     }
 
@@ -1148,26 +1156,30 @@ impl State {
     }
 
     action step(self) -> State {
-        any {
-            self.time_out(),
-            self.start(),
-            self.send(),
-            self.finish(),
-            self.deliver_any(Heard),
-            self.deliver_any(Lost),
-            self.deliver_any(Unawaited),
-        }
+        any { self.directory(), self.deliver_any(), }
     }
 
-    action next(self) -> State {
+    // The Directory's own part of a step.
+    action directory(self) -> State {
+        any { self.time_out(), self.start(), self.send(), self.finish(), }
+    }
+
+    // What the operator, the clients and the faults do.
+    action around(self) -> State {
         any {
-            self.step(),
             self.plan(),
             self.abort(),
             self.crash(),
             self.lose(),
             any x: Shard { self.write(x), self.fail(x) },
         }
+    }
+
+    // specs/proofs/slot-moves.spock proves the invariants of each part of
+    // this apart: `directory`, `around` and every `deliver_*` of
+    // `deliver_any` (test/repo/repo-config.test.ts checks none is left out).
+    action next(self) -> State {
+        any { self.step(), self.around(), }
     }
 
     // ---- What must hold ---------------------------------------------------------
@@ -1225,9 +1237,8 @@ impl State {
     // ---- Why they hold ------------------------------------------------------
     //
     // Facts true of every state that together say why the invariants above
-    // hold. `fixed` searches them too. They are meant to carry a proof by
-    // induction, but there is none yet: spock's solver runs out of time on
-    // a few of the calls' deliveries.
+    // hold. `fixed` searches them too, and they carry the proof by
+    // induction in specs/proofs/slot-moves.spock.
 
     // Every move so far, and what it left on the shards and in flight, is
     // numbered up to the last one planned; a shard's record is its last
@@ -1429,34 +1440,35 @@ impl State {
     }
 
     // A call of the move in progress is one its steps so far may have sent.
-    fn sent_by(self, m: Move, to: Shard, c: Call) -> Bool {
-        let n = fence_of(c).n;
+    fn sent_by(self, m: Move, c: Msg) -> Bool {
+        let n = c.f.n;
+        let to = c.to;
         (if m.st == Aborting { n <= 4 || n == 7 } else { n <= rank(m.st) })
-        && match c {
-            BeginImport(_) => to == m.to && n == 1,
-            BeginTracking(_) => to == m.from && n == 1,
-            ExportPage(_) => to == m.from && n == 2,
-            ImportPage(_, _) => to == m.to && (n == 2 || n == 4),
-            BeginExport(_) => to == m.from && n == 3,
-            ExportDelta(_) => to == m.from && n == 4,
-            Activate(_) => to == m.to && n == 5,
-            Release(_) => to == m.from && n == 6,
-            AbortImport(_) => to == m.to && n == 7,
-            AbortExport(_) => to == m.from && n == 7,
+        && match c.call {
+            BeginImport => to == m.to && n == 1,
+            BeginTracking => to == m.from && n == 1,
+            ExportPage => to == m.from && n == 2,
+            ImportPage(_) => to == m.to && (n == 2 || n == 4),
+            BeginExport => to == m.from && n == 3,
+            ExportDelta => to == m.from && n == 4,
+            Activate => to == m.to && n == 5,
+            Release => to == m.from && n == 6,
+            AbortImport => to == m.to && n == 7,
+            AbortExport => to == m.from && n == 7,
         }
     }
 
     // Whether a call is one of the move in progress.
-    fn current(self, c: Call) -> Bool {
+    fn current(self, f: Fence) -> Bool {
         match self.mv {
-            Some(m) => fence_of(c).id == m.id,
+            Some(m) => f.id == m.id,
             None => false,
         }
     }
 
     fn calls_numbered(self) -> Bool {
         all c in self.net {
-            let f = fence_of(c.msg.call);
+            let f = c.msg.f;
             1 <= f.id && f.id <= self.planned && 1 <= f.n && f.n <= 7
         }
     }
@@ -1465,34 +1477,33 @@ impl State {
     // seen a newer fence, or (a repeat) has already done what it asks.
     fn old_moves_seen(self) -> Bool {
         all c in self.net {
-            self.current(c.msg.call)
+            self.current(c.msg.f)
             || self.down == Some(c.msg.to)
             || match self.sh[c.msg.to].rec {
                 None => false,
-                Some(r) => fence_of(c.msg.call).id <= r.fence.id,
+                Some(r) => c.msg.f.id <= r.fence.id,
             }
         }
     }
 
     fn old_ranks_seen(self) -> Bool {
         all c in self.net {
-            self.current(c.msg.call)
+            self.current(c.msg.f)
             || self.down == Some(c.msg.to)
             || match self.sh[c.msg.to].rec {
                 None => true,
-                Some(r) => r.fence.id != fence_of(c.msg.call).id
-                || fence_of(c.msg.call).n <= r.fence.n,
+                Some(r) => r.fence.id != c.msg.f.id || c.msg.f.n <= r.fence.n,
             }
         }
     }
 
     fn old_repeats_done(self) -> Bool {
         all c in self.net {
-            self.current(c.msg.call)
+            self.current(c.msg.f)
             || self.down == Some(c.msg.to)
             || match self.sh[c.msg.to].rec {
                 None => true,
-                Some(r) => r.fence != fence_of(c.msg.call) || done(self.sh[c.msg.to], c.msg.call),
+                Some(r) => r.fence != c.msg.f || done(self.sh[c.msg.to], c.msg.call),
             }
         }
     }
@@ -1500,7 +1511,7 @@ impl State {
     fn calls_of_the_move(self) -> Bool {
         match self.mv {
             Some(m) => all c in self.net {
-                fence_of(c.msg.call).id == m.id ==> self.sent_by(m, c.msg.to, c.msg.call)
+                c.msg.f.id == m.id ==> self.sent_by(m, c.msg)
             },
             None => true,
         }
@@ -1514,13 +1525,13 @@ impl State {
                 let s = self.sh[m.from];
                 all c in self.net {
                     match c.msg.call {
-                        ImportPage(f, p) => f.id == m.id
+                        ImportPage(p) => c.msg.f.id == m.id
                         ==> (
-                            f.n == 2 && (m.st == Live || m.st == Freezing || m.st == Frozen)
+                            c.msg.f.n == 2 && (m.st == Live || m.st == Freezing || m.st == Frozen)
                             ==> s.dirty || p == row_page(s)
                         )
                         && (
-                            f.n == 4 && (m.st == Frozen || m.st == Committed)
+                            c.msg.f.n == 4 && (m.st == Frozen || m.st == Committed)
                             ==> p == delta_page(s)
                         ),
                         _ => true,
