@@ -15,13 +15,13 @@
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
   <img alt="TypeScript strict" src="https://img.shields.io/badge/TypeScript-strict-3178c6">
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20dependencies-0-success">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-700%2B%20in%20workerd-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-2%2C000%2B%20in%20workerd-brightgreen">
 </p>
 
 <p align="center">
   <a href="#documentation">Docs</a> &middot;
   <a href="#quickstart">Quickstart</a> &middot;
-  <a href="docs/agents.md">AI agents</a> &middot;
+  <a href="#built-for-ai-agents">AI agents</a> &middot;
   <a href="#a-tour-of-the-api">Tour</a> &middot;
   <a href="docs/api.md">API reference</a> &middot;
   <a href="docs/architecture.md">How it works</a> &middot;
@@ -43,8 +43,19 @@ moves data between them while you keep working, runs transactions that
 span them, and ships every change to R2 so you can restore any moment of
 the last 30 days.
 
-There is nothing to host. The whole database is a TypeScript Worker with
-no runtime dependencies.
+There is no server to run. The whole database is a TypeScript Worker with
+no runtime dependencies, which you deploy to your own Cloudflare account.
+
+**Where to start:**
+
+- **Try it:** the [Quickstart](#quickstart) runs it on your machine, with
+  no Cloudflare account.
+- **Use it from code:** the [tour of the API](#a-tour-of-the-api), then the
+  [TypeScript client](client/README.md).
+- **Connect an AI agent:** [the essentials for agents](#the-essentials-for-agents).
+- **Run it:** [deploy to your own account](docs/deploying.md#deploy-to-your-own-account),
+  then the [runbook](docs/runbook.md).
+- **Change it:** [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## What you get
 
@@ -58,7 +69,7 @@ no runtime dependencies.
 | 📈 **Grows with you**     | Add shards with one call. Data moves in the background while reads and writes continue.                                                                                               |
 | 🛟 **Backups built in**   | Every change reaches R2 within about a second. Restore one shard, or the whole cluster, to any point in time.                                                                         |
 | 🔭 **Observable**         | Structured logs, W3C tracing, per-route metrics, an invariant audit and a latency check for your alerts.                                                                              |
-| 🤖 **Built for agents**   | An MCP server, scoped and minted tokens, dry runs, change sets, approvals, budgets, search, an activity log, undo and a kill switch: [see below](#built-for-ai-agents).               |
+| 🤖 **Built for agents**   | An MCP server, scoped tokens, dry runs, branches, change sets, approvals, budgets, search, undo and a kill switch: [see below](#built-for-ai-agents).                                 |
 
 **Good fit:** application state, user settings, carts and orders, feature
 data, balances and credits: anything that needs correctness more than
@@ -68,9 +79,8 @@ complex queries, from code already running on Cloudflare.
 key, or by key prefix within a hash tag; an opt-in
 [search](docs/api.md#search) finds keys under the prefixes an operator
 indexes, by their words or their meaning, but it is not a query
-language. It is
-called from servers and Workers, not from browsers: tokens must stay
-secret.
+language. Nor is it called from browsers, only from servers and Workers:
+tokens must stay secret.
 
 ## Built for AI agents
 
@@ -91,43 +101,58 @@ cap, stop and undo what it does:
            a consumer of your Queue    ◄── change push ◄──────────┘
 ```
 
-- **[MCP server](docs/api.md#mcp)** at `POST /mcp`: tools, resources and
-  prompts, each answered by a data route with the caller's token; for a
-  hosted agent such as a claude.ai connector, [OAuth](docs/api.md#oauth-for-mcp).
-- **[Scoped, read-only and minted tokens](docs/api.md#per-client-tokens-and-scopes)**:
-  each agent its own client, limited to key and account prefixes; an
-  agent can [mint a narrower, short-lived token](docs/api.md#guard-rails-for-agents)
-  for a sub-agent. [`GET /whoami`](docs/api.md#who-am-i) says what a
-  token may do.
-- **[Errors an agent can act on](docs/api.md#errors)**: every error says
-  whether to retry (`retryable`) and what to do next (`hint`).
-- **[Dry runs](docs/api.md#dry-runs)** of every write, and
-  **[JSON Schemas per key prefix](docs/api.md#key-schemas)** that refuse a
-  malformed value before it is written.
-- **[Leases with fencing tokens](docs/api.md#leases)** and
-  **[work queues](docs/api.md#work-queues)** for agents that share work.
-- **[Change sets](docs/api.md#change-sets)** and
-  **[transfer approvals](docs/api.md#guard-rails-for-agents)**: a person
-  decides before the write lands; **budgets** cap writes and spending.
-- **[An activity log](docs/api.md#activity-log)** of each agent's writes,
-  **[attribution](docs/api.md#who-wrote-what)** of every change, and
-  **undo** of the last five minutes (`POST /kv-undo`).
-- **[A kill switch](docs/api.md#suspending-a-client)**: suspend a client,
-  instantly if you ask for it, and resume it; and
-  **[metrics per agent](docs/runbook.md#per-agent)**.
+### The essentials for agents
 
-- **[Search](docs/api.md#search)** (`POST /search`, MCP `search`): find
-  keys by the words they hold, or by meaning with Workers AI, under the
-  prefixes an operator indexes; and
-  **[change push](docs/api.md#change-push)**: every change under a
-  prefix sent to a Cloudflare Queue, for agents that react instead of
-  polling ([a consumer](examples/queue-consumer/README.md)).
+- **Connect** over MCP at `POST /mcp` (Streamable HTTP, JSON answers), or
+  over HTTP with the routes in [`docs/openapi.json`](docs/openapi.json).
+  Both take `Authorization: Bearer <token>`. In Claude Code:
 
-Start with the [agent guide](docs/agents.md): a five-minute quickstart on
-your machine, then the whole walkthrough. `node scripts/playground.mjs`
-plays a narrated multi-agent demo against `npm run dev`, and
-`node scripts/agent-conformance.mjs` checks the agent contract step by
-step ([Try it locally](docs/agents.md#try-it-locally)).
+  ```sh
+  claude mcp add --transport http stratadb https://<your-worker>/mcp \
+    --header "Authorization: Bearer <token>"
+  ```
+
+- **Call `GET /whoami` first** (MCP tool `whoami`). It says what the token
+  may do, its budgets, the size limits and the features this server has.
+- **Send an `Idempotency-Key` with every write.** To retry, send the same
+  request with the same key; never make a new key for a retry.
+- **Handle errors by their fields.** Branch on `error`, resend unchanged
+  only if `retryable` is true, and otherwise do what `hint` says.
+- **Check before you write** with `X-Stratadb-Dry-Run: true`: the same
+  checks and the same answer, and nothing is written.
+- **Don't overwrite others:** send the version you read in `If-Match`. On
+  a `412`, read again before you decide.
+- **Encode keys in URLs:** `{order:7}:status` is
+  `/kv/%7Border:7%7D:status`. In JSON bodies, write keys as they are.
+
+The [agent guide](docs/agents.md) has a five-minute quickstart and the
+whole walkthrough, with
+[what to do on every error](docs/agents.md#every-error-and-what-to-do).
+
+### What agents and their operators can do
+
+| To                                   | Use                                                                                                                                                                          |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Connect an agent                     | The [MCP server](docs/api.md#mcp): tools, resources and prompts; [OAuth](docs/api.md#oauth-for-mcp) for hosted agents such as claude.ai                                      |
+| Limit what an agent can reach        | [Scoped and read-only tokens](docs/api.md#per-client-tokens-and-scopes); an agent can [mint a narrower, short-lived one](docs/api.md#guard-rails-for-agents) for a sub-agent |
+| Cap writes and spending              | [Budgets](docs/api.md#guard-rails-for-agents) per client and per minted token                                                                                                |
+| Refuse malformed values              | [JSON Schemas](docs/api.md#key-schemas) per key prefix                                                                                                                       |
+| Try changes in private               | [Branches](docs/api.md#branches): a copy-on-write copy of a prefix, proposed for review or thrown away                                                                       |
+| Have a person decide first           | [Change sets](docs/api.md#change-sets) for writes, [approvals](docs/api.md#guard-rails-for-agents) for large transfers                                                       |
+| Run several steps, undone on failure | [Sagas](docs/api.md#sagas)                                                                                                                                                   |
+| Share work between agents            | [Leases](docs/api.md#leases) with fencing tokens, and [work queues](docs/api.md#work-queues)                                                                                 |
+| Find keys by words or meaning        | [Search](docs/api.md#search), under the prefixes an operator indexes                                                                                                         |
+| React to changes instead of polling  | [Change push](docs/api.md#change-push) to a Cloudflare Queue ([example consumer](examples/queue-consumer/README.md))                                                         |
+| See what an agent did                | Its [activity log](docs/api.md#activity-log), [who wrote what](docs/api.md#who-wrote-what), and [metrics per agent](docs/runbook.md#per-agent)                               |
+| Undo or stop it                      | `POST /kv-undo` for the last five minutes; [suspend the client](docs/api.md#suspending-a-client), instantly if you ask for it                                                |
+
+To see it all working, start `npm run dev` (the [Quickstart](#quickstart)
+below) and, in another terminal, run the narrated demo with several
+agents ([Try it locally](docs/agents.md#try-it-locally)):
+
+```sh
+STRATADB_ADMIN_TOKEN=local-admin-token node scripts/playground.mjs
+```
 
 ## Quickstart
 
@@ -158,7 +183,18 @@ That's a working database. Everything below runs against it.
 ## A tour of the API
 
 Every request except `GET /health` needs `Authorization: Bearer <token>`.
-Errors always look like `{"error": "...", "reason": "...", "requestId": "..."}`.
+Every error has the same shape: a code, what went wrong, whether the same
+request can be retried, and what to do next.
+
+```json
+{
+  "error": "not_found",
+  "reason": "key does not exist",
+  "requestId": "3ac4e962-c5a2-432d-a4c2-abc688c38484",
+  "retryable": false,
+  "hint": "Nothing exists there; check the route, or create the resource first."
+}
+```
 
 ### 1. Store, read and delete values
 
@@ -229,7 +265,7 @@ curl -X POST "$URL/ledger/transfers" -H "Authorization: Bearer $TOKEN" \
   -d '{"fromAccount": "bank", "toAccount": "alice", "amount": 10000}'
 
 curl "$URL/ledger/accounts/alice" -H "Authorization: Bearer $TOKEN"
-# {"accountId":"alice","kind":"user","balance":10000,"version":1}
+# {"accountId":"alice","kind":"user","balance":10000,"version":1,"createdBy":"default"}
 ```
 
 `GET /ledger/accounts/alice/entries` lists the account's history.
@@ -294,20 +330,20 @@ keeps them in R2 for you.
 
 ### Status codes at a glance
 
-| Code              | Meaning                                                          | What to do                                          |
-| ----------------- | ---------------------------------------------------------------- | --------------------------------------------------- |
-| `200` `201` `204` | It worked                                                        |                                                     |
-| `400`             | The request is malformed                                         | Fix it; `reason` says what's wrong                  |
-| `401`             | Missing or wrong token                                           | Check the `Authorization` header                    |
-| `403`             | The token's scope doesn't cover that key or ledger action        | Use a token with the right scope                    |
-| `404`             | No such key or account                                           |                                                     |
-| `409`             | A conflict, or an idempotency key reused for a different request | Re-read and retry, or use a new key                 |
-| `410`             | That snapshot is more than five minutes old                      | Read again without `snapshot`                       |
-| `412`             | Your `If-Match` / `If-None-Match` failed                         | Re-read, then decide                                |
-| `413`             | Over a size limit                                                |                                                     |
-| `422`             | Valid but refused (insufficient funds, say)                      |                                                     |
-| `429`             | Too many requests                                                | Wait for `Retry-After`                              |
-| `503`             | Briefly unavailable; outcome unknown                             | Retry after `Retry-After`, **same idempotency key** |
+| Code              | Meaning                                                          | What to do                                                    |
+| ----------------- | ---------------------------------------------------------------- | ------------------------------------------------------------- |
+| `200` `201` `204` | It worked                                                        |                                                               |
+| `400`             | The request is malformed                                         | Fix it; `reason` says what's wrong                            |
+| `401`             | Missing or wrong token                                           | Check the `Authorization` header                              |
+| `403`             | The token's scope doesn't cover that key or ledger action        | Use a token with the right scope                              |
+| `404`             | No such key or account                                           | Check the key; create it if it should exist                   |
+| `409`             | A conflict, or an idempotency key reused for a different request | Re-read and retry, or use a new key                           |
+| `410`             | That snapshot is more than five minutes old                      | Read again without `snapshot`                                 |
+| `412`             | Your `If-Match` / `If-None-Match` failed                         | Re-read, then decide                                          |
+| `413`             | Over a size limit                                                | Send less: [the limits](docs/api.md#observability-and-limits) |
+| `422`             | Valid but refused (insufficient funds, say)                      | Read `reason` and `hint`; the same request fails again        |
+| `429`             | Too many requests                                                | Wait for `Retry-After`                                        |
+| `503`             | Briefly unavailable; outcome unknown                             | Retry after `Retry-After`, **same idempotency key**           |
 
 The [API reference](docs/api.md) has every route, header and limit, and
 [every error code](docs/api.md#errors) with whether it is safe to retry.
@@ -379,7 +415,9 @@ curl "$URL/admin/audit?deep=true"   -H "Authorization: Bearer $ADMIN"           
 
 From there you can abort a rebalance, flip read-only maintenance mode
 without a deploy, take snapshots, and restore a shard or the whole
-cluster to a point in time. The [runbook](docs/runbook.md) walks through
+cluster to a point in time. An opt-in
+[operator console](docs/runbook.md#operator-console) does the everyday
+parts from a web page. The [runbook](docs/runbook.md) walks through
 each of these, plus alerts and incident playbooks. To deploy your own
 copy on your own Cloudflare account, follow
 [Deploy to your own account](docs/deploying.md#deploy-to-your-own-account): about ten minutes,
@@ -432,28 +470,36 @@ design trade-offs and how it is tested, is in
   work: see the [runbook](docs/runbook.md#backup-and-restore) for what a
   restore cannot do.
 
+The riskiest protocols, slot moves and transfers among them, are modelled
+in [`specs/`](specs), and a model checker proves the models' safety, on
+top of the tests; [How it is verified](docs/architecture.md#how-it-is-verified) says
+what is proved, what is searched and what is tested.
+
 ## Documentation
 
 | Read this                                     | For                                                           |
 | --------------------------------------------- | ------------------------------------------------------------- |
 | [API reference](docs/api.md)                  | Every route, header, status code and limit                    |
 | [AI agents](docs/agents.md)                   | A 5-minute agent quickstart, then the whole agent walkthrough |
+| [OpenAPI document](docs/openapi.json)         | The data routes as OpenAPI 3.1, for tools and code generators |
 | [How stratadb works](docs/architecture.md)    | Architecture, protocols, guarantees, design decisions, tests  |
 | [Developing and deploying](docs/deploying.md) | Local development, CI, deploying by hand, token rotation      |
 | [Runbook](docs/runbook.md)                    | Operating, monitoring, backups, restores and incidents        |
 | [TypeScript client](client/README.md)         | Calling stratadb from an app, with typed calls and retries    |
 | [Changelog](CHANGELOG.md)                     | What changed in each release of the server and the client     |
+| [AGENTS.md](AGENTS.md)                        | Working on this repository: commands, map, invariants         |
 | [Security](SECURITY.md)                       | Reporting a vulnerability, and the security model             |
 
 ## Contributing
 
 ```bash
-npm run check   # types, formatting, docs build, semguard rules, spock models, then all 700+ tests in workerd
+npm run check   # types, formatting, docs build, semguard rules, spock models, then 2,000+ tests in workerd
 ```
 
 `npm run check` must pass before every commit. The tests run in `workerd`
 against real Durable Objects, KV, R2 and the Cache API, and include crash
-matrices, fault injection and a linearizability checker. See
+matrices, fault injection, a seeded cluster simulation and a
+linearizability checker. See
 [CONTRIBUTING.md](CONTRIBUTING.md) for how to propose a change,
 [docs/deploying.md](docs/deploying.md) for the details, and
 [AGENTS.md](AGENTS.md) for the commands, the repository map and the
