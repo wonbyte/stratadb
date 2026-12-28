@@ -43,7 +43,7 @@
     "marked": "18.4.1",
     "playwright-core": "1.66.1",
     "prettier": "3.10.3",
-    "typescript": "7.0.2",
+    "typescript": "7.1.2",
     "vitest": "5.1.2",
     "wrangler": "4.176.0"
   },
